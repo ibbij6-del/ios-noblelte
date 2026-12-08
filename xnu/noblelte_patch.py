@@ -1008,14 +1008,20 @@ def patch_xnu(xnu_dir: Path) -> None:
         gpu_text = gpu_text.replace(old_s, new_s, 1)
         print(f"OK [{lbl}] -> herolte_gpu.c")
 
-    # Default herogpu=0 in herolte_gpu_probe (until Mali-T760 bringup)
+    # Default herogpu=0 in herolte_gpu_probe (until Mali-T760 bringup) + arm AVC panic recorder
     old_gpu_en = "\tint enabled = 1;\n\tthread_t thread;\n\tuint32_t twrp = 0;"
-    new_gpu_en = "\tint enabled = 0;\n\tthread_t thread;\n\tuint32_t twrp = 0;"
+    new_gpu_en = (
+        "\tint enabled = 0;\n"
+        "\tthread_t thread;\n"
+        "\tuint32_t twrp = 0;\n"
+        "\textern void noblelte_panic_hook_init(void);\n"
+        "\tnoblelte_panic_hook_init();"
+    )
     if gpu_text.count(old_gpu_en) == 1:
         gpu_text = gpu_text.replace(old_gpu_en, new_gpu_en, 1)
-        print("OK [herogpu default 0] -> herolte_gpu.c")
+        print("OK [herogpu default 0 + panic hook init] -> herolte_gpu.c")
     else:
-        print("NOTE: herogpu enabled line differed; leaving to boot-arg herogpu=0")
+        raise AssertionError("herogpu enabled line differed in herolte_gpu_probe")
 
     gpu_path.write_text(gpu_text, encoding="utf-8")
 
@@ -1078,6 +1084,155 @@ def patch_xnu(xnu_dir: Path) -> None:
             '\tuint32_t on = 0;        /* Note 5: S7/NoteFE DSIM backlight off by default */',
             "SweetFramebuffer.cpp notefe_bl default 0",
         )
+
+    # Relocate SweetFramebuffer hardcoded 0xa0000000 / 0xa0400000 display surfaces to 0x8e000000..0x8effffff
+    # so they NEVER collide with Note 5 managed XNU DRAM at 0x90000000..0xd8000000!
+    replace_exact(
+        fb_path,
+        "fSurface = sweet_surface_create_physical(0xa0000000ULL,",
+        "fSurface = sweet_surface_create_physical(0x8e000000ULL,",
+        "SweetFramebuffer.cpp relocate default surface 0xa0000000 -> 0x8e000000",
+    )
+    fb_text2 = fb_path.read_text(encoding="utf-8")
+    zc_cnt = fb_text2.count("0xa0400000ULL")
+    assert zc_cnt == 3, f"[SweetFramebuffer.cpp 0xa0400000ULL] expected 3 matches, found {zc_cnt}"
+    fb_path.write_text(fb_text2.replace("0xa0400000ULL", "0x8e400000ULL"), encoding="utf-8")
+    print("OK [SweetFramebuffer.cpp relocate notefe_zc pool 0xa0400000 -> 0x8e400000] -> SweetFramebuffer.cpp")
+
+    # 6b. Note 5 preserved /proc/avc_msg (0x48204000) panic recorder + opt-in auto-reboot to TWRP (heropanicreboot=1)
+    emmc_path = xnu_dir / "bsd/dev/a5xelte_emmc.c"
+    replace_exact(
+        emmc_path,
+        "/* _cnputs may execute in any context. Keep this path free of locks and I/O. */\n"
+        "void a5xelte_log_append(const char *c, int size);\n"
+        "void\n"
+        "a5xelte_log_append(const char *c, int size)\n"
+        "{\n"
+        "\tif (size <= 0) {\n"
+        "\t\treturn;\n"
+        "\t}\n"
+        "\tuint64_t at = os_atomic_add_orig(&emmc_log_total, (uint64_t)size, relaxed);\n"
+        "\tfor (int i = 0; i < size; i++) {\n"
+        "\t\temmc_log_ring[(at + (uint64_t)i) % A5_LOG_SIZE] = c[i];\n"
+        "\t}\n"
+        "}",
+        "extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);\n"
+        "static vm_offset_t noble_avc_va;\n"
+        "static vm_offset_t noble_pmu_va;\n"
+        "static uint32_t noble_avc_pos;\n"
+        "static int noble_avc_panicked;\n"
+        "static int noble_panic_reboot;\n"
+        "\n"
+        "void noblelte_panic_hook_init(void);\n"
+        "void\n"
+        "noblelte_panic_hook_init(void)\n"
+        "{\n"
+        "\tint pr = 0;\n"
+        "\tPE_parse_boot_argn(\"heropanicreboot\", &pr, sizeof(pr));\n"
+        "\tnoble_panic_reboot = pr;\n"
+        "\tnoble_pmu_va = ml_io_map(0x105c0000u, 0x1000u);\n"
+        "\tvm_offset_t avc = ml_io_map_wcomb(0x48204000u, 0x40000u);\n"
+        "\tif (avc) {\n"
+        "\t\tstatic const char hdr[] = \"=== NOBLELTE XNU AVC PANIC LOG ===\\n\";\n"
+        "\t\tvolatile char *dst = (volatile char *)avc;\n"
+        "\t\tfor (uint32_t i = 0; i < sizeof(hdr) - 1; i++) {\n"
+        "\t\t\tdst[i] = hdr[i];\n"
+        "\t\t}\n"
+        "\t\tdst[sizeof(hdr) - 1] = '\\0';\n"
+        "\t\t__asm__ volatile (\"dsb sy\" ::: \"memory\");\n"
+        "\t\tnoble_avc_pos = (uint32_t)(sizeof(hdr) - 1);\n"
+        "\t\tnoble_avc_va = avc;\n"
+        "\t}\n"
+        "}\n"
+        "\n"
+        "void noblelte_panic_append(const char *c, int size);\n"
+        "void\n"
+        "noblelte_panic_append(const char *c, int size)\n"
+        "{\n"
+        "\tif (size <= 0 || noble_avc_va == 0) {\n"
+        "\t\treturn;\n"
+        "\t}\n"
+        "\tvolatile char *dst = (volatile char *)noble_avc_va;\n"
+        "\tif (!noble_avc_panicked) {\n"
+        "\t\tnoble_avc_panicked = 1;\n"
+        "\t\tuint64_t total = os_atomic_load(&emmc_log_total, relaxed);\n"
+        "\t\tuint64_t pre = total > 12288u ? 12288u : total;\n"
+        "\t\tuint64_t p0 = total - pre;\n"
+        "\t\tfor (uint64_t k = 0; k < pre && noble_avc_pos < 28000u; k++) {\n"
+        "\t\t\tchar ch = emmc_log_ring[(p0 + k) % A5_LOG_SIZE];\n"
+        "\t\t\tdst[noble_avc_pos++] = ch ? ch : ' ';\n"
+        "\t\t}\n"
+        "\t\tstatic const char sep[] = \"\\n=== PANIC OUTPUT ===\\n\";\n"
+        "\t\tfor (uint32_t k = 0; k < sizeof(sep) - 1 && noble_avc_pos < 31000u; k++) {\n"
+        "\t\t\tdst[noble_avc_pos++] = sep[k];\n"
+        "\t\t}\n"
+        "\t}\n"
+        "\tfor (int i = 0; i < size && noble_avc_pos < 32400u; i++) {\n"
+        "\t\tdst[noble_avc_pos++] = c[i] ? c[i] : ' ';\n"
+        "\t}\n"
+        "\tdst[noble_avc_pos] = '\\0';\n"
+        "\t__asm__ volatile (\"dsb sy\" ::: \"memory\");\n"
+        "\tif (noble_panic_reboot && noble_pmu_va != 0) {\n"
+        "\t\tstatic const char end_pat[] = \"report this panic\";\n"
+        "\t\tstatic uint32_t pat_idx = 0;\n"
+        "\t\tfor (int i = 0; i < size; i++) {\n"
+        "\t\t\tif (c[i] == end_pat[pat_idx]) {\n"
+        "\t\t\t\tif (++pat_idx == sizeof(end_pat) - 1) {\n"
+        "\t\t\t\t\tnoble_panic_reboot = 0;\n"
+        "\t\t\t\t\t*(volatile uint32_t *)(noble_pmu_va + 0x808u) = 0x12345678u;\n"
+        "\t\t\t\t\t*(volatile uint32_t *)(noble_pmu_va + 0x80cu) = 0x12345674u;\n"
+        "\t\t\t\t\t__asm__ volatile (\"dsb sy\" ::: \"memory\");\n"
+        "\t\t\t\t\t*(volatile uint32_t *)(noble_pmu_va + 0x400u) = 1u;\n"
+        "\t\t\t\t\t__asm__ volatile (\"dsb sy\" ::: \"memory\");\n"
+        "\t\t\t\t\tbreak;\n"
+        "\t\t\t\t}\n"
+        "\t\t\t} else {\n"
+        "\t\t\t\tpat_idx = (c[i] == end_pat[0]) ? 1u : 0u;\n"
+        "\t\t\t}\n"
+        "\t\t}\n"
+        "\t}\n"
+        "}\n"
+        "\n"
+        "/* _cnputs may execute in any context. Keep this path free of locks and I/O. */\n"
+        "void a5xelte_log_append(const char *c, int size);\n"
+        "void\n"
+        "a5xelte_log_append(const char *c, int size)\n"
+        "{\n"
+        "\tif (size <= 0) {\n"
+        "\t\treturn;\n"
+        "\t}\n"
+        "\tuint64_t at = os_atomic_add_orig(&emmc_log_total, (uint64_t)size, relaxed);\n"
+        "\tfor (int i = 0; i < size; i++) {\n"
+        "\t\temmc_log_ring[(at + (uint64_t)i) % A5_LOG_SIZE] = c[i];\n"
+        "\t}\n"
+        "}",
+        "a5xelte_emmc.c Note 5 AVC panic recorder + heropanicreboot",
+    )
+    sc_path = xnu_dir / "osfmk/console/serial_console.c"
+    replace_exact(
+        sc_path,
+        "#if defined(ARM64_BOARD_CONFIG_A5XELTE)\n"
+        "extern void a5xelte_log_append(const char *c, int size); /* bsd/dev/a5xelte_emmc.c */\n"
+        "#endif",
+        "#if defined(ARM64_BOARD_CONFIG_A5XELTE)\n"
+        "extern void a5xelte_log_append(const char *c, int size); /* bsd/dev/a5xelte_emmc.c */\n"
+        "extern void noblelte_panic_append(const char *c, int size);\n"
+        "#endif",
+        "serial_console.c decl noblelte_panic_append",
+    )
+    replace_exact(
+        sc_path,
+        "#if defined(ARM64_BOARD_CONFIG_A5XELTE)\n"
+        "\ta5xelte_log_append(c, size);\n"
+        "#endif",
+        "#if defined(ARM64_BOARD_CONFIG_A5XELTE)\n"
+        "\ta5xelte_log_append(c, size);\n"
+        "\tif (panic_active()) {\n"
+        "\t\tnoblelte_panic_append(c, size);\n"
+        "\t}\n"
+        "#endif",
+        "serial_console.c call noblelte_panic_append on panic",
+    )
 
     # 7. Exynos 7420 UFS (0x15570000) hardware quirks + fast HEROLOG1 flushing:
     #    Verified live on SM-N920L hardware via bare-metal probe:
