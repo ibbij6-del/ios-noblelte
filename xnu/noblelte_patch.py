@@ -828,12 +828,102 @@ hg_wifi_thread(__unused void *arg, __unused wait_result_t wr)
 def patch_xnu(xnu_dir: Path) -> None:
     print(f"Applying NOBLELTE (Exynos 7420 / SM-N920L) adaptations to {xnu_dir}...")
 
-    # 1. A5XELTE.h: Note 5 5.7" 1440x2560 = 518 ppi
+    # 1. Exynos 7420 Physical Timer (CNTPCT_EL0 / CNTP_TVAL_EL0 / CNTP_CTL_EL0 / PPI 14 = INTID 30):
+    #    Exynos 7420 PSCI leaves CNTVOFF_EL2 uninitialized on secondary CPUs (hence Linux exynos7420.dtsi
+    #    sets 'use-physical-timer'), which caused recount.c:964 bit-63 panic on CPU 1. Switching to the
+    #    hardware-shared physical counter + PPI 14 (INTID 30) gives clean 4-core/8-core SMP!
     replace_exact(
         xnu_dir / "pexpert/pexpert/arm64/A5XELTE.h",
-        "#define A5XELTE_FB_DOT_PITCH          577   /* 1440 pixels across 5.1 inches */",
-        "#define A5XELTE_FB_DOT_PITCH          518   /* 1440 pixels across 5.7 inches (Note 5) */",
-        "A5XELTE.h dot pitch",
+        "#define A5XELTE_VTIMER_INTID         27",
+        "#define A5XELTE_VTIMER_INTID         30  /* Note 5 Exynos 7420: Non-Secure Physical Timer PPI 14 */",
+        "A5XELTE.h physical timer INTID 30",
+    )
+    fiq_path = xnu_dir / "pexpert/arm/pe_fiq.c"
+    fiq_text = fiq_path.read_text(encoding="utf-8")
+    assert fiq_text.count("(1U << 27) | (1U << 1)") == 2, f"pe_fiq.c expected 2 timer bitmasks, got {fiq_text.count('(1U << 27) | (1U << 1)')}"
+    fiq_path.write_text(fiq_text.replace("(1U << 27) | (1U << 1)", "(1U << 30) | (1U << 1)"), encoding="utf-8")
+    print("OK [pe_fiq.c GICv2 PPI 14 INTID 30] -> pe_fiq.c")
+
+    mr_path = xnu_dir / "osfmk/arm64/machine_routines.c"
+    for old_s, new_s, lbl in [
+        (
+            "\treturn USER_TIMEBASE_SPEC;",
+            "\treturn USER_TIMEBASE_NONE; /* Note 5: EL0 uses physical counter via kernel/trap */",
+            "machine_routines.c USER_TIMEBASE_NONE",
+        ),
+        (
+            '\t\t__builtin_arm_wsr64("CNTV_TVAL_EL0", (uint64_t)dec_value);',
+            '\t\t__builtin_arm_wsr64("CNTP_TVAL_EL0", (uint64_t)dec_value);',
+            "machine_routines.c ml_set_decrementer CNTP",
+        ),
+        (
+            '\treturn __builtin_arm_rsr64("CNTVCT_EL0");',
+            '\treturn __builtin_arm_rsr64("CNTPCT_EL0");',
+            "machine_routines.c nonspeculative_timebase CNTPCT",
+        ),
+        (
+            '\t\tclock = __builtin_arm_rsr64("CNTVCT_EL0");',
+            '\t\tclock = __builtin_arm_rsr64("CNTPCT_EL0");',
+            "machine_routines.c ml_get_speculative_timebase CNTPCT",
+        ),
+        (
+            '\t\twide_val = __builtin_arm_rsr64("CNTV_TVAL_EL0");',
+            '\t\twide_val = __builtin_arm_rsr64("CNTP_TVAL_EL0");',
+            "machine_routines.c ml_get_decrementer CNTP",
+        ),
+        (
+            '\tuint64_t cntv_ctl = __builtin_arm_rsr64("CNTV_CTL_EL0");',
+            '\tuint64_t cntv_ctl = __builtin_arm_rsr64("CNTP_CTL_EL0");',
+            "machine_routines.c ml_get_timer_pending CNTP",
+        ),
+        (
+            '\tuint64_t cntvctl = CNTV_CTL_EL0_ENABLE; /* One wants to use 32 bits, but "mrs" prefers it this way */\n\n'
+            '\t__builtin_arm_wsr64("CNTV_CTL_EL0", cntvctl);\n'
+            '\t/* disable the physical timer as a precaution, as its registers reset to architecturally unknown values */\n'
+            '\t__builtin_arm_wsr64("CNTP_CTL_EL0", CNTP_CTL_EL0_IMASKED);',
+            '\tuint64_t cntpctl = CNTP_CTL_EL0_ENABLE;\n\n'
+            '\t__builtin_arm_wsr64("CNTP_CTL_EL0", cntpctl);\n'
+            '\t/* Note 5 Exynos 7420: use physical timer, mask virtual timer */\n'
+            '\t__builtin_arm_wsr64("CNTV_CTL_EL0", CNTV_CTL_EL0_IMASKED);',
+            "machine_routines.c enable physical timer",
+        ),
+    ]:
+        replace_exact(mr_path, old_s, new_s, lbl)
+
+    # Route any direct EL0 MRS CNTVCT_EL0/CNTPCT_EL0 traps cleanly to CNTPCT_EL0 via v80emu
+    replace_exact(
+        xnu_dir / "osfmk/arm64/sleh.c",
+        "\tCOPYIN(get_saved_state_pc(state), (char *)&instr, sizeof(instr));\n\tcodes[1] = instr;",
+        "\tCOPYIN(get_saved_state_pc(state), (char *)&instr, sizeof(instr));\n"
+        "#if HEROLTE_V80EMU\n"
+        "\tif (herolte_v80emu_handle(state, instr)) {\n"
+        "\t\treturn;\n"
+        "\t}\n"
+        "#endif\n"
+        "\tcodes[1] = instr;",
+        "sleh.c handle_msr_trap v80emu",
+    )
+    replace_exact(
+        xnu_dir / "osfmk/arm64/herolte_v80emu_core.h",
+        "#define V80EMU_SR_CNTPCTSS      V80EMU_SYSREG(3, 3, 14, 0, 5)\n"
+        "#define V80EMU_SR_CNTVCTSS      V80EMU_SYSREG(3, 3, 14, 0, 6)",
+        "#define V80EMU_SR_CNTPCT        V80EMU_SYSREG(3, 3, 14, 0, 1)\n"
+        "#define V80EMU_SR_CNTVCT        V80EMU_SYSREG(3, 3, 14, 0, 2)\n"
+        "#define V80EMU_SR_CNTPCTSS      V80EMU_SYSREG(3, 3, 14, 0, 5)\n"
+        "#define V80EMU_SR_CNTVCTSS      V80EMU_SYSREG(3, 3, 14, 0, 6)",
+        "herolte_v80emu_core.h CNTVCT/CNTPCT defs",
+    )
+    replace_exact(
+        xnu_dir / "osfmk/arm64/herolte_v80emu_core.h",
+        "\t\tif (sr == V80EMU_SR_CNTVCTSS || sr == V80EMU_SR_CNTPCTSS) {",
+        "\t\tif (sr == V80EMU_SR_CNTVCTSS || sr == V80EMU_SR_CNTPCTSS || sr == V80EMU_SR_CNTVCT || sr == V80EMU_SR_CNTPCT) {",
+        "herolte_v80emu_core.h handle CNTVCT/CNTPCT",
+    )
+    replace_exact(
+        xnu_dir / "osfmk/arm64/herolte_v80emu.c",
+        '\treturn physical ? __builtin_arm_rsr64("CNTPCT_EL0") : __builtin_arm_rsr64("CNTVCT_EL0");',
+        '\t(void)physical;\n\treturn __builtin_arm_rsr64("CNTPCT_EL0");',
+        "herolte_v80emu.c always read CNTPCT_EL0",
     )
 
     # 2. a5xelte_keys.c: Note 5 GPIO buttons (Power GPA2-2, Vol+ GPA0-2, Vol- GPA0-3, Home GPA0-5)
