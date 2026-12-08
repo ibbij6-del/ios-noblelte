@@ -1066,6 +1066,56 @@ def patch_xnu(xnu_dir: Path) -> None:
             "SweetFramebuffer.cpp notefe_bl default 0",
         )
 
+    # 7. Rootless diagnostic logging (herolog=2): lets ufsprobe=1 start HEROLOG1 on USERDATA
+    #    and flush every 2 s even before an HFSX rootfs is flashed, so every boot test can be
+    #    audited losslessly via tools/noblelte-log-pull.ps1.
+    ufs_path = xnu_dir / "bsd/dev/herolte_ufs.c"
+    replace_exact(
+        ufs_path,
+        '\tsu.regs = ml_io_map(reg[0], MAX(reg[1], (uintptr_t)HEROLTE_UFS_MAP));\n'
+        '\tif (kmem_alloc_contig(kernel_map, &su.dma, DMA_SIZE, PAGE_MASK, 0, 0,\n'
+        '\t    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {',
+        '\tif (!su.regs) {\n'
+        '\t\tsu.regs = ml_io_map(reg[0], MAX(reg[1], (uintptr_t)HEROLTE_UFS_MAP));\n'
+        '\t}\n'
+        '\tif (!su.dma && kmem_alloc_contig(kernel_map, &su.dma, DMA_SIZE, PAGE_MASK, 0, 0,\n'
+        '\t    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {',
+        "herolte_ufs.c reuse regs/dma in init",
+    )
+    replace_exact(
+        ufs_path,
+        '\tfor (;;) {\n'
+        '\t\t(void)tsleep(&herolte_log_chan, PZERO, "herolog", hz * 10);',
+        '\tuint32_t period = 10;\n'
+        '\t{\n'
+        '\t\tuint32_t lm = 1;\n'
+        '\t\tPE_parse_boot_argn("herolog", &lm, sizeof(lm));\n'
+        '\t\tif (lm == 2) {\n'
+        '\t\t\tperiod = 2;\n'
+        '\t\t}\n'
+        '\t}\n'
+        '\tfor (;;) {\n'
+        '\t\t(void)tsleep(&herolte_log_chan, PZERO, "herolog", hz * (int)period);',
+        "herolte_ufs.c herolog=2 fast 2s flush",
+    )
+    replace_exact(
+        ufs_path,
+        '\tlck_mtx_unlock(&herolte_ufs_lock);\n'
+        '\tprintf("HEROLTE UFS: probe done (%d)\\n", error);\n'
+        '}',
+        '\tlck_mtx_unlock(&herolte_ufs_lock);\n'
+        '\tprintf("HEROLTE UFS: probe done (%d)\\n", error);\n'
+        '\t{\n'
+        '\t\tuint32_t lm = 0;\n'
+        '\t\tPE_parse_boot_argn("herolog", &lm, sizeof(lm));\n'
+        '\t\tif (lm == 2 && !su.ready) {\n'
+        '\t\t\t(void)herolte_ufs_init();\n'
+        '\t\t}\n'
+        '\t}\n'
+        '}',
+        "herolte_ufs.c herolog=2 start from ufsprobe",
+    )
+
     print("ALL NOBLELTE (Exynos 7420) XNU PATCHES APPLIED CLEANLY!")
 
 
