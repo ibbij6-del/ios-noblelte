@@ -893,14 +893,21 @@ def patch_xnu(xnu_dir: Path) -> None:
     # Route any direct EL0 MRS CNTVCT_EL0/CNTPCT_EL0 traps cleanly to CNTPCT_EL0 via v80emu
     replace_exact(
         xnu_dir / "osfmk/arm64/sleh.c",
-        "\tCOPYIN(get_saved_state_pc(state), (char *)&instr, sizeof(instr));\n\tcodes[1] = instr;",
-        "\tCOPYIN(get_saved_state_pc(state), (char *)&instr, sizeof(instr));\n"
-        "#if HEROLTE_V80EMU\n"
-        "\tif (herolte_v80emu_handle(state, instr)) {\n"
-        "\t\treturn;\n"
-        "\t}\n"
-        "#endif\n"
-        "\tcodes[1] = instr;",
+        '\tif (PSR64_IS_KERNEL(get_saved_state_cpsr(state))) {\n'
+        '\t\tpanic("MSR/MRS trap (ESR 0x%x) from kernel", esr);\n'
+        '\t}\n\n'
+        '\tCOPYIN(get_saved_state_pc(state), (char *)&instr, sizeof(instr));\n'
+        '\tcodes[1] = instr;',
+        '\tif (PSR64_IS_KERNEL(get_saved_state_cpsr(state))) {\n'
+        '\t\tpanic("MSR/MRS trap (ESR 0x%x) from kernel", esr);\n'
+        '\t}\n\n'
+        '\tCOPYIN(get_saved_state_pc(state), (char *)&instr, sizeof(instr));\n'
+        '#if HEROLTE_V80EMU\n'
+        '\tif (herolte_v80emu_handle(state, instr)) {\n'
+        '\t\treturn;\n'
+        '\t}\n'
+        '#endif\n'
+        '\tcodes[1] = instr;',
         "sleh.c handle_msr_trap v80emu",
     )
     replace_exact(
@@ -973,7 +980,9 @@ def patch_xnu(xnu_dir: Path) -> None:
 
     # Default S7-only heropower/herotmu/herovgr/herofb2 to 0 on Note 5
     for old_s, new_s, lbl in [
-        ("int power = 1;", "int power = 0;", "heropower default 0"),
+        ('int power = 1;                                          /* heropower=0: no sleep or heat rates (0330) */',
+         'int power = 0;                                          /* Note 5: S7 sleep/heat rates off by default */',
+         "heropower default 0"),
         ("uint32_t hot = 80, tmu_on = 1;", "uint32_t hot = 80, tmu_on = 0;", "herotmu default 0"),
         ('\t\tuint32_t on = 1;\n\t\tPE_parse_boot_argn("herovgr", &on, sizeof(on));',
          '\t\tuint32_t on = 0;\n\t\tPE_parse_boot_argn("herovgr", &on, sizeof(on));',
