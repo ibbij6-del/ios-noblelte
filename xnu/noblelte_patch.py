@@ -2471,12 +2471,12 @@ def patch_xnu(xnu_dir: Path) -> None:
 
     gpu_text_aud = gpu_path.read_text(encoding="utf-8")
     aud_pat = re.compile(
-        r"/\*\s*\n \* Boot-arg heroaudio=1: the first step to sound.*?/\*\s*\n \* Boot-arg herotwrp=SECONDS:",
+        r"/\*\s*\n \* Boot-arg heroaudio=1: the first step to sound.*?/\*\s*\n \* What the memory and the buses run at,",
         re.MULTILINE | re.DOTALL,
     )
     ma = aud_pat.search(gpu_text_aud)
     assert ma is not None, "could not locate S7 heroaudio block in bsd/dev/herolte_gpu.c"
-    gpu_text_aud = gpu_text_aud[: ma.start()] + NOBLELTE_AUDIO_BLOCK + "/*\n * Boot-arg herotwrp=SECONDS:" + gpu_text_aud[ma.end() :]
+    gpu_text_aud = gpu_text_aud[: ma.start()] + NOBLELTE_AUDIO_BLOCK + "/*\n * What the memory and the buses run at," + gpu_text_aud[ma.end() :]
     gpu_path.write_text(gpu_text_aud, encoding="utf-8")
     print("OK [herolte_gpu.c Note 5 WM1840 + MAX98505 + I2S0 audio driver] -> herolte_gpu.c")
     print("ALL NOBLELTE (Exynos 7420) XNU PATCHES APPLIED CLEANLY!")
