@@ -55,6 +55,7 @@ jobs:
           PY
           python3 tools/ios18/v80strip.py --scan out/v80stress-r || true
           codesign -s - -f out/v80stress-r
+          sdk=$(xcrun --sdk iphoneos --show-sdk-path)
           mkdir -p out/audio
           xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 -isysroot "$sdk" \
             -O2 -w -bundle -Igpu/hakios-audio -o out/audio/HakiosAudio gpu/hakios-audio/audio_plugin.c \
