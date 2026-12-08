@@ -1066,10 +1066,59 @@ def patch_xnu(xnu_dir: Path) -> None:
             "SweetFramebuffer.cpp notefe_bl default 0",
         )
 
-    # 7. Rootless diagnostic logging (herolog=2): lets ufsprobe=1 start HEROLOG1 on USERDATA
-    #    and flush every 2 s even before an HFSX rootfs is flashed, so every boot test can be
-    #    audited losslessly via tools/noblelte-log-pull.ps1.
+    # 7. Exynos 7420 UFS (0x15570000) hardware quirks + fast HEROLOG1 flushing:
+    #    Verified live on SM-N920L hardware via bare-metal probe:
+    #      - S-Boot leaves UFS active & ready (HCS=0x10F, UTRLRSR=1, VS_TXPRDT/RXPRDT=0xC,
+    #        VS_NEXUS=0xFFFF), but REG_HCE (+0x34) reads 0x00000000! Checking !(hce & 1)
+    #        falsely rejected the live host with ENXIO.
+    #      - Sending W-LUN 0xD0 TEST UNIT READY/START STOP UNIT jams Exynos 7420 slot 0
+    #        (OCS=0x07), whereas LUN 0 is already Active and responds to TUR & READ(10)
+    #        in 13-71 us with OCS=0.
     ufs_path = xnu_dir / "bsd/dev/herolte_ufs.c"
+    replace_exact(
+        ufs_path,
+        '\tuint32_t hce = ufs_rd(REG_HCE), hcs = ufs_rd(REG_HCS);\n'
+        '\tif (!(hce & 1) || !(hcs & HCS_DP) || !(hcs & HCS_UTRLRDY)) {\n'
+        '\t\tprintf("HEROLTE UFS: host not ready (hce 0x%x hcs 0x%x)\\n", hce, hcs);\n'
+        '\t\treturn ENXIO;\n'
+        '\t}',
+        '\tuint32_t hce = ufs_rd(REG_HCE), hcs = ufs_rd(REG_HCS);\n'
+        '\t/* Note 5 Exynos 7420: REG_HCE reads 0 even while HCS=0x10F and UTRLRSR=1 */\n'
+        '\tif (!(hcs & HCS_DP) || !(hcs & HCS_UTRLRDY)) {\n'
+        '\t\tprintf("HEROLTE UFS: host not ready (hce 0x%x hcs 0x%x)\\n", hce, hcs);\n'
+        '\t\treturn ENXIO;\n'
+        '\t}\n'
+        '\t(void)hce;',
+        "herolte_ufs.c Exynos 7420 ignore HCE==0 when HCS ready",
+    )
+    replace_exact(
+        ufs_path,
+        'static int\n'
+        'ufs_wake_device(void)\n'
+        '{\n'
+        '\tstatic const uint8_t tur[6] = { 0x00 };\n'
+        '\tstatic const uint8_t ssu[6] = { 0x1b, 0, 0, 0, 0x10, 0 };\n'
+        '\tint error = 0;\n\n'
+        '\tsu.lun = 0xd0;                          /* UFS Device W-LUN */\n'
+        '\tfor (int i = 0; i < 3 && (error = ufs_scsi(tur, sizeof(tur), 0, false)); i++) {\n'
+        '\t}\n'
+        '\tprintf("HEROLTE UFS: device W-LUN TEST UNIT READY %d\\n", error);\n'
+        '\tfor (int i = 0; i < 3 && (error = ufs_scsi(ssu, sizeof(ssu), 0, false)); i++) {\n'
+        '\t}\n'
+        '\tprintf("HEROLTE UFS: START STOP UNIT (ACTIVE) %d\\n", error);\n'
+        '\tsu.lun = 0;\n'
+        '\treturn error;\n'
+        '}',
+        'static int\n'
+        'ufs_wake_device(void)\n'
+        '{\n'
+        '\t/* Note 5 Exynos 7420: S-Boot leaves LUN 0 Active; W-LUN 0xD0 jams slot 0 (OCS=0x07). */\n'
+        '\tsu.lun = 0;\n'
+        '\tprintf("HEROLTE UFS: Exynos 7420 LUN 0 already active (skipping W-LUN 0xD0)\\n");\n'
+        '\treturn 0;\n'
+        '}',
+        "herolte_ufs.c Exynos 7420 skip W-LUN 0xD0 wake",
+    )
     replace_exact(
         ufs_path,
         '\tsu.regs = ml_io_map(reg[0], MAX(reg[1], (uintptr_t)HEROLTE_UFS_MAP));\n'
@@ -1086,7 +1135,7 @@ def patch_xnu(xnu_dir: Path) -> None:
         ufs_path,
         '\tfor (;;) {\n'
         '\t\t(void)tsleep(&herolte_log_chan, PZERO, "herolog", hz * 10);',
-        '\tuint32_t period = 10;\n'
+        '\tuint32_t period = 5;\n'
         '\t{\n'
         '\t\tuint32_t lm = 1;\n'
         '\t\tPE_parse_boot_argn("herolog", &lm, sizeof(lm));\n'
@@ -1094,9 +1143,9 @@ def patch_xnu(xnu_dir: Path) -> None:
         '\t\t\tperiod = 2;\n'
         '\t\t}\n'
         '\t}\n'
-        '\tfor (;;) {\n'
-        '\t\t(void)tsleep(&herolte_log_chan, PZERO, "herolog", hz * (int)period);',
-        "herolte_ufs.c herolog=2 fast 2s flush",
+        '\tfor (bool first_flush = true;; first_flush = false) {\n'
+        '\t\t(void)tsleep(&herolte_log_chan, PZERO, "herolog", first_flush ? hz : hz * (int)period);',
+        "herolte_ufs.c fast 1s initial + 5s/2s herolog flush",
     )
     replace_exact(
         ufs_path,
