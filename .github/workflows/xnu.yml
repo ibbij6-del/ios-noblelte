@@ -22,6 +22,7 @@ on:
     branches: [main, herolte, codex/a5xelte-bringup]
     paths:
       - "xnu/patches/**"
+      - "xnu/noblelte_patch.py"
       - ".github/workflows/xnu.yml"
 
 concurrency:
@@ -74,6 +75,12 @@ jobs:
           assert text.count(old) == 1, 'darwin-xnu-build firehose line changed'
           path.write_text(text.replace(old, new))
           print('firehose:', new)
+          old_p = '\n    patches\n'
+          new_p = '\n    patches\n    python3 ../xnu/noblelte_patch.py "${WORK_DIR}/xnu"\n'
+          t2 = path.read_text()
+          assert t2.count(old_p) == 1, 'dxb build.sh patches line changed'
+          path.write_text(t2.replace(old_p, new_p, 1))
+          print('hooked xnu/noblelte_patch.py into dxb/build.sh')
           PY
           ls dxb/patches
 
