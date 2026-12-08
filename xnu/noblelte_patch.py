@@ -199,12 +199,18 @@ ht_msg_at(vm_offset_t i2c, uint8_t addr, bool receive, uint8_t *bytes, unsigned 
 			xfer_done = true;
 		}
 		if (receive) {
-			while (done < count && ((ht_rd(i2c, HSI2C_FIFO_STAT) >> 16) & 0x7fu)) {
+			/* Exynos 7420 HSI2C: snapshot RX FIFO count before popping and wait >=1us
+			 * between FIFO_STAT polls so APB pop latency never duplicates byte 0. */
+			unsigned avail = (ht_rd(i2c, HSI2C_FIFO_STAT) >> 16) & 0x7fu;
+			while (done < count && avail > 0) {
 				bytes[done++] = (uint8_t)ht_rd(i2c, HSI2C_RX_DATA);
+				avail--;
 			}
 		} else {
-			while (done < count && !(ht_rd(i2c, HSI2C_FIFO_STAT) & (1u << 7))) {
+			unsigned tries = 0;
+			while (done < count && tries < 32 && !(ht_rd(i2c, HSI2C_FIFO_STAT) & (1u << 7))) {
 				ht_wr(i2c, HSI2C_TX_DATA, bytes[done++]);
+				tries++;
 			}
 		}
 		if (done == count && (xfer_done || receive)) {
@@ -217,7 +223,7 @@ ht_msg_at(vm_offset_t i2c, uint8_t addr, bool receive, uint8_t *bytes, unsigned 
 			}
 			break;
 		}
-		delay(1);
+		delay(5);
 	}
 	static unsigned errors_logged;
 	if (log_err && errors_logged++ < 16) {
@@ -375,10 +381,13 @@ static bool
 fts_event(unsigned *lines)
 {
 	uint8_t op = FTS_READ_ONE_EVENT;
-	uint8_t e[8] = {0};
-	if (!fts_read(&op, 1, e, sizeof(e), true)) {
+	uint8_t raw[9] = {0};
+	if (!fts_read(&op, 1, raw, sizeof(raw), true)) {
 		return false;
 	}
+	/* Verified live on SM-N920L: FTS5AD56 0x85 read returns 1 dummy byte at raw[0],
+	 * followed by the real 8-byte event packet in raw[1..8]. */
+	const uint8_t *e = raw + 1;
 	if (e[0] == FTS_EV_NO_EVENT) {
 		return false;
 	}
@@ -416,6 +425,10 @@ fts_event(unsigned *lines)
 	if (e[0] == FTS_EV_CONTROLLER_READY) {
 		printf("NOBLELTE TOUCH: controller ready event, re-arming sense\n");
 		fts_arm_chip();
+		return true;
+	}
+	if (e[0] == 0x11u || e[0] == 0x16u) {
+		/* STMicro FTS sleep-out ready (0x11) / status event (0x16) */
 		return true;
 	}
 	if (*lines < 64) {
