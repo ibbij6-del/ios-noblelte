@@ -163,6 +163,12 @@ write_disabled_jobs(void)
 		"com.apple.nehelper",
 		"com.apple.passd",
 		"com.apple.cryptexd",
+		"com.apple.coreduetd",
+		"com.apple.biomed",
+		"com.apple.dasd",
+		"com.apple.chronod",
+		"com.apple.identityservicesd",
+		"com.apple.contextstored",
 	};
 	(void)mkdir("/private/var/db/com.apple.xpc.launchd", 0755);
 	FILE *f = fopen("/private/var/db/com.apple.xpc.launchd/disabled.plist", "w");
@@ -183,19 +189,44 @@ static void
 configure_ui_and_autolock(void)
 {
 	int secs = 15;
+	int dark = 2;
 	CFNumberRef n15 = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &secs);
+	CFNumberRef n2 = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &dark);
 
+	/* Reduce Transparency + Reduce Motion for much smoother CPU-rendered UI */
 	CFPreferencesSetValue(CFSTR("EnhancedBackgroundContrastEnabled"), kCFBooleanTrue,
 	    CFSTR("com.apple.Accessibility"), CFSTR("mobile"), kCFPreferencesAnyHost);
+	CFPreferencesSetValue(CFSTR("EnhanceBackgroundContrastEnabled"), kCFBooleanTrue,
+	    CFSTR("com.apple.Accessibility"), CFSTR("mobile"), kCFPreferencesAnyHost);
+	CFPreferencesSetValue(CFSTR("ReduceMotionEnabled"), kCFBooleanTrue,
+	    CFSTR("com.apple.Accessibility"), CFSTR("mobile"), kCFPreferencesAnyHost);
 	(void)CFPreferencesSynchronize(CFSTR("com.apple.Accessibility"), CFSTR("mobile"), kCFPreferencesAnyHost);
+
+	/* Dark Mode + dark AMOLED wallpaper appearance */
+	CFPreferencesSetValue(CFSTR("AppleInterfaceStyle"), CFSTR("Dark"),
+	    kCFPreferencesAnyApplication, CFSTR("mobile"), kCFPreferencesAnyHost);
+	(void)CFPreferencesSynchronize(kCFPreferencesAnyApplication, CFSTR("mobile"), kCFPreferencesAnyHost);
+	if (n2) {
+		CFPreferencesSetValue(CFSTR("UIUserInterfaceStyle"), n2,
+		    CFSTR("com.apple.uikitservices"), CFSTR("mobile"), kCFPreferencesAnyHost);
+		CFPreferencesSetValue(CFSTR("UIUserInterfaceStyleMode"), n2,
+		    CFSTR("com.apple.uikitservices"), CFSTR("mobile"), kCFPreferencesAnyHost);
+		(void)CFPreferencesSynchronize(CFSTR("com.apple.uikitservices"), CFSTR("mobile"), kCFPreferencesAnyHost);
+		CFPreferencesSetValue(CFSTR("UIUserInterfaceStyle"), n2,
+		    CFSTR("com.apple.UIKit"), CFSTR("mobile"), kCFPreferencesAnyHost);
+		(void)CFPreferencesSynchronize(CFSTR("com.apple.UIKit"), CFSTR("mobile"), kCFPreferencesAnyHost);
+		CFRelease(n2);
+	}
 
 	if (n15) {
 		CFPreferencesSetValue(CFSTR("SBAutoLockTime"), n15,
 		    CFSTR("com.apple.springboard"), CFSTR("mobile"), kCFPreferencesAnyHost);
+		CFPreferencesSetValue(CFSTR("SBDarkModeEnabled"), kCFBooleanTrue,
+		    CFSTR("com.apple.springboard"), CFSTR("mobile"), kCFPreferencesAnyHost);
 		(void)CFPreferencesSynchronize(CFSTR("com.apple.springboard"), CFSTR("mobile"), kCFPreferencesAnyHost);
 		CFRelease(n15);
 	}
-	say("noblelte-autorun: Reduce Transparency on, SBAutoLockTime=15s\n");
+	say("noblelte-autorun: Dark Mode + Reduce Motion/Transparency on, SBAutoLockTime=15s\n");
 }
 
 static void
@@ -255,12 +286,17 @@ init_bluetooth(void)
 int
 main(void)
 {
-	say("noblelte-autorun: starting (v7)\n");
+	say("noblelte-autorun: starting (v7.3)\n");
 	int hal_changed = 0;
 	hal_changed |= disable_bt_audio();
 	hal_changed |= install_audio_plugin();
 	write_disabled_jobs();
 	configure_ui_and_autolock();
+	restart_proc("coreduetd");
+	restart_proc("biomed");
+	restart_proc("dasd");
+	restart_proc("chronod");
+	restart_proc("identityservicesd");
 	init_bluetooth();
 	if (hal_changed) {
 		sleep(2);
