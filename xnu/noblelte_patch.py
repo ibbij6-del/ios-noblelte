@@ -215,7 +215,7 @@ ht_msg_at_stop(vm_offset_t i2c, uint8_t addr, bool receive, uint8_t *bytes, unsi
 				tries++;
 			}
 		}
-		if (done == count && (xfer_done || receive || !stop)) {
+		if (done == count && (xfer_done || (receive && stop))) {
 			ht_wr(i2c, HSI2C_INT_EN, 0);
 			if (!stop) {
 				return true;
@@ -318,6 +318,7 @@ ht_enable_supplies(void)
 
 /* Exported for Note 5 audio driver (bsd/dev/herolte_gpu.c): S2MPS15 codec rails + MAX98505 @ 0x31 on HSI2C_0. */
 bool noblelte_s2mps15_enable_codec_rails(void);
+bool noblelte_s2mps15_enable_bt_clk32k(void);
 bool noblelte_amp_i2c_read(uint8_t reg, uint8_t *out);
 bool noblelte_amp_i2c_write(uint8_t reg, uint8_t val);
 
@@ -422,6 +423,43 @@ noblelte_s2mps15_enable_codec_rails(void)
 	printf("NOBLELTE AUDIO: S2MPS15 LDO16(1.8V) %#x->%#x LDO26(1.2V) %#x->%#x\n", l16, l16_a, l26, l26_a);
 	ht_msleep(10);
 	return ok16 && ok26;
+}
+
+bool
+noblelte_s2mps15_enable_bt_clk32k(void)
+{
+	static vm_offset_t peric0, bus0, i2c4;
+	uint8_t rtc = 0, rtc_a = 0;
+	bool ok;
+	if (!peric0) {
+		peric0 = ml_io_map(0x13610000u, 0x1000);
+	}
+	if (!bus0) {
+		bus0 = ml_io_map(HT_BUS0_PINS_PA, 0x1000);
+	}
+	if (!i2c4) {
+		i2c4 = ml_io_map(HT_PMIC_I2C_PA, 0x1000);
+	}
+	if (!peric0 || !bus0 || !i2c4) {
+		return false;
+	}
+	/* Ensure PCLK_HSI2C4 (ENABLE_PCLK_PERIC0 bit 10) is unmasked. */
+	ht_wr(peric0, 0x900, ht_rd(peric0, 0x900) | (1u << 10));
+	ht_wr(bus0, 0x1c8, (ht_rd(bus0, 0x1c8) & ~0xfu) | 0xfu);
+	ht_wr(bus0, 0x1c0, (ht_rd(bus0, 0x1c0) & ~0xffu) | 0x22u);
+	ht_bus_init_at(i2c4);
+
+	ok = ht_pmic_reg_rd(i2c4, S2MPS15_ADDR, 0x0cu, &rtc);
+	if (ok) {
+		uint8_t want = (uint8_t)(rtc | 0x14u); /* bit 2: BT_EN32KHZ, bit 4: low-jitter */
+		if (want != rtc) {
+			ok = ht_pmic_reg_wr(i2c4, S2MPS15_ADDR, 0x0cu, want);
+		}
+		(void)ht_pmic_reg_rd(i2c4, S2MPS15_ADDR, 0x0cu, &rtc_a);
+	}
+	printf("NOBLELTE BT: S2MPS15 RTC_BUF(32kHz) %#x -> %#x\n", rtc, rtc_a);
+	ht_msleep(10);
+	return ok;
 }
 
 static bool
@@ -2442,7 +2480,7 @@ def patch_xnu(xnu_dir: Path) -> None:
         "\t\t\t\ttries++;\n"
         "\t\t\t}\n"
         "\t\t}\n"
-        "\t\tif (done == count && (xfer_done || receive || !stop)) {\n"
+        "\t\tif (done == count && (xfer_done || (receive && stop))) {\n"
         "\t\t\tfg_wr(fg_i2c, HSI2C_INT_EN, 0);\n"
         "\t\t\tif (!stop) {\n"
         "\t\t\t\treturn true;\n"
@@ -3221,6 +3259,11 @@ def patch_xnu(xnu_dir: Path) -> None:
         '\t\t\t\t"networkserviceproxy", "mobileassetd", "PerfPowerServices",\n'
         '\t\t\t\t"findmylocated", "nehelper", "passd", "cryptexd",\n'
         '\t\t\t\t"KaleidoscopePoster", "MauiAUSP", "SiriAUSP",\n'
+        '\t\t\t\t"AegirPoster", "CollectionsPoster", "EmojiPosterExtension",\n'
+        '\t\t\t\t"GradientPosterExtension", "WeatherPoster",\n'
+        '\t\t\t\t"ScreenTimeWidget", "CalendarWidgetExtension", "SleepWidgetExtension",\n'
+        '\t\t\t\t"WeatherWidget", "GeneralMapsWidget", "WorldClockWidget",\n'
+        '\t\t\t\t"HealthMedicationsWidgetExtension",\n'
         '\t\t\t\t"BooksWidgetExtension", "NewsToday2", "StocksWidget", "TipsWidget",\n'
         '\t\t\t\t"FitnessWidget", "PhotosReliveWidget", "MusicWidgets", "HomeWidget",\n'
         '\t\t\t\t"PodcastsWidget", "RemindersWidgetExtension", "PassbookWidgetsExtension-iPhone",\n'
@@ -3330,7 +3373,7 @@ def patch_xnu(xnu_dir: Path) -> None:
         "\tnotefe_pin(pins_f, 0xa0, 1, 1, -1, 0);          /* Note 5 BT_EN gpf4-1 output low */\n"
         "\tdelay(10000);\n"
         "\tnotefe_pin(pins_f, 0xa0, 1, -1, -1, 1);         /* Note 5 BT_EN high */\n"
-        "\tdelay(100000);\n"
+        "\tdelay(150000);\n"
         "\tnotefe_wr(uart, 0x0c, 1u << 4);                 /* UMCON: auto RTS/CTS */\n"
         '\tprintf("NOTEFE BT: Note 5 chip powered: BT_EN dat %#x, UMSTAT %#x (bit 0 = CTS)\\n", notefe_rd(pins_f, 0xa4),\n'
         "\t    notefe_rd(uart, 0x1c));",
@@ -3394,16 +3437,21 @@ def patch_xnu(xnu_dir: Path) -> None:
         "\t\tdelay(10);\n"
         "\t}\n"
         "\tnotefe_wr(pmu, 0x3028u, 1u << 28);\n"
-        "\t/* Note 5 CMU_AUD: ungate clocks, select 24 MHz fin_pll (bit 0 = 0), zero UART dividers */\n"
-        "\tnotefe_wr(aud, 0x200u, notefe_rd(aud, 0x200u) & ~1u);\n"
+        "\t/* Note 5 CMU_AUD: ungate clocks, select 24 MHz fin_pll (bit 20 = 0), zero UART dividers */\n"
+        "\tnotefe_wr(aud, 0x200u, notefe_rd(aud, 0x200u) & ~(1u << 20));\n"
         "\tnotefe_wr(aud, 0x604u, notefe_rd(aud, 0x604u) & ~((0xfu << 24) | (0xfu << 12)));\n"
         "\tnotefe_wr(aud, 0x800u, 0xffffffffu);\n"
         "\tnotefe_wr(aud, 0x900u, 0xffffffffu);\n"
         "\tnotefe_wr(aud, 0xa00u, 0xffffffffu);\n"
+        "\tdelay(50);\n"
         "\t/* LPASS_CORE_SW_RESET (+0x08): unreset UART (bit 10) + MEM/DMA */\n"
         "\tnotefe_wr(lpass, 0x08u, notefe_rd(lpass, 0x08u) | (1u << 10) | (1u << 1) | (1u << 0));\n"
         '\tprintf("NOTEFE BT: Note 5 AUD stat=%#x lpass_rst=%#x cmu mux=%#x div1=%#x\\n",\n'
         "\t    notefe_rd(pmu, 0x4004u), notefe_rd(lpass, 0x08u), notefe_rd(aud, 0x200u), notefe_rd(aud, 0x604u));\n"
+        "\t{\n"
+        "\t\textern bool noblelte_s2mps15_enable_bt_clk32k(void);\n"
+        "\t\t(void)noblelte_s2mps15_enable_bt_clk32k();\n"
+        "\t}\n"
         '\tnotefe_bt_bank("gpz1 (aud uart)", pins, 0x20, 0);\n'
         '\tnotefe_bt_bank("gpf4 (BT_EN)", pins_f, 0xa0, 1);\n'
         '\tnotefe_bt_bank("gpr3 (BT_WAKE)", pins_i, 0x60, 4);\n'
