@@ -3,6 +3,8 @@
  * Run as root at boot by com.herolte.autorun (/private/var/herolte/autorun).
  */
 #include <CoreFoundation/CoreFoundation.h>
+#include <dirent.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -15,6 +17,7 @@
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
+#include <zlib.h>
 
 extern int proc_listallpids(void *buffer, int buffersize);
 extern int proc_name(int pid, void *buffer, uint32_t buffersize);
@@ -226,7 +229,263 @@ configure_ui_and_autolock(void)
 		(void)CFPreferencesSynchronize(CFSTR("com.apple.springboard"), CFSTR("mobile"), kCFPreferencesAnyHost);
 		CFRelease(n15);
 	}
+	/* Clear bright cached Lock/Home bitmaps so Dark Mode non-strain AMOLED wallpaper applies */
+	(void)unlink("/private/var/mobile/Library/SpringBoard/LockBackground.cpbitmap");
+	(void)unlink("/private/var/mobile/Library/SpringBoard/HomeBackground.cpbitmap");
 	say("noblelte-autorun: Dark Mode + Reduce Motion/Transparency on, SBAutoLockTime=15s\n");
+}
+
+static void
+mkdir_p(const char *path)
+{
+	char tmp[1024];
+	size_t len = strlen(path);
+	if (len == 0 || len >= sizeof(tmp)) {
+		return;
+	}
+	memcpy(tmp, path, len + 1);
+	for (char *p = tmp + 1; *p; p++) {
+		if (*p == '/') {
+			*p = '\0';
+			(void)mkdir(tmp, 0755);
+			*p = '/';
+		}
+	}
+	(void)mkdir(tmp, 0755);
+}
+
+static uint16_t
+rd16(const uint8_t *p)
+{
+	return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+static uint32_t
+rd32(const uint8_t *p)
+{
+	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static int
+install_ipa(void)
+{
+	const char *ipa = DROP_DIR "wa.ipa";
+	struct stat st;
+	if (stat(ipa, &st) != 0 || st.st_size < 64) {
+		return 0;
+	}
+	void *zl = dlopen("/usr/lib/libz.1.dylib", RTLD_LAZY);
+	if (!zl) {
+		say("noblelte-autorun: dlopen libz failed\n");
+		return 0;
+	}
+	int (*fn_init2)(z_streamp, int, const char *, int) = dlsym(zl, "inflateInit2_");
+	int (*fn_inflate)(z_streamp, int) = dlsym(zl, "inflate");
+	int (*fn_end)(z_streamp) = dlsym(zl, "inflateEnd");
+	if (!fn_init2 || !fn_inflate || !fn_end) {
+		say("noblelte-autorun: dlsym libz failed\n");
+		dlclose(zl);
+		return 0;
+	}
+	FILE *fp = fopen(ipa, "rb");
+	if (!fp) {
+		dlclose(zl);
+		return 0;
+	}
+	off_t fsz = st.st_size;
+	size_t tail = (size_t)(fsz > 65557 ? 65557 : fsz);
+	uint8_t *tbuf = malloc(tail);
+	if (!tbuf) {
+		fclose(fp);
+		dlclose(zl);
+		return 0;
+	}
+	fseeko(fp, fsz - (off_t)tail, SEEK_SET);
+	if (fread(tbuf, 1, tail, fp) != tail) {
+		free(tbuf);
+		fclose(fp);
+		dlclose(zl);
+		return 0;
+	}
+	ssize_t eocd = -1;
+	for (ssize_t i = (ssize_t)tail - 22; i >= 0; i--) {
+		if (rd32(tbuf + i) == 0x06054b50u) {
+			eocd = i;
+			break;
+		}
+	}
+	if (eocd < 0) {
+		say("noblelte-autorun: wa.ipa missing ZIP EOCD\n");
+		free(tbuf);
+		fclose(fp);
+		dlclose(zl);
+		return 0;
+	}
+	uint16_t nent = rd16(tbuf + eocd + 10);
+	uint32_t cd_sz = rd32(tbuf + eocd + 12);
+	uint32_t cd_off = rd32(tbuf + eocd + 16);
+	free(tbuf);
+
+	uint8_t *cd = malloc(cd_sz);
+	if (!cd) {
+		fclose(fp);
+		dlclose(zl);
+		return 0;
+	}
+	fseeko(fp, (off_t)cd_off, SEEK_SET);
+	if (fread(cd, 1, cd_sz, fp) != cd_sz) {
+		free(cd);
+		fclose(fp);
+		dlclose(zl);
+		return 0;
+	}
+
+	uint8_t *inbuf = malloc(65536);
+	uint8_t *outbuf = malloc(65536);
+	if (!inbuf || !outbuf) {
+		free(inbuf);
+		free(outbuf);
+		free(cd);
+		fclose(fp);
+		dlclose(zl);
+		return 0;
+	}
+
+	say("noblelte-autorun: installing wa.ipa (%u entries, %lld B)\n", nent, (long long)fsz);
+	size_t pos = 0;
+	unsigned extracted = 0, failed = 0;
+	for (uint16_t e = 0; e < nent && pos + 46 <= cd_sz; e++) {
+		if (rd32(cd + pos) != 0x02014b50u) {
+			break;
+		}
+		uint16_t method = rd16(cd + pos + 10);
+		uint32_t csize = rd32(cd + pos + 20);
+		uint16_t nlen = rd16(cd + pos + 28);
+		uint16_t xlen = rd16(cd + pos + 30);
+		uint16_t clen = rd16(cd + pos + 32);
+		uint32_t lhoff = rd32(cd + pos + 42);
+		const char *name = (const char *)(cd + pos + 46);
+		pos += 46u + nlen + xlen + clen;
+
+		if (nlen <= 8 || nlen >= 800 || memcmp(name, "Payload/", 8) != 0 || name[nlen - 1] == '/') {
+			continue;
+		}
+		char dst[1024];
+		snprintf(dst, sizeof(dst), "/Applications/%.*s", (int)(nlen - 8), name + 8);
+		char *slash = strrchr(dst, '/');
+		if (slash) {
+			*slash = '\0';
+			mkdir_p(dst);
+			*slash = '/';
+		}
+		uint8_t lh[30];
+		fseeko(fp, (off_t)lhoff, SEEK_SET);
+		if (fread(lh, 1, 30, fp) != 30 || rd32(lh) != 0x04034b50u) {
+			failed++;
+			continue;
+		}
+		fseeko(fp, (off_t)(lhoff + 30u + rd16(lh + 26) + rd16(lh + 28)), SEEK_SET);
+		int ofd = open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+		if (ofd < 0) {
+			failed++;
+			continue;
+		}
+		uint32_t first4 = 0;
+		bool got_magic = false;
+		bool ok = true;
+		if (method == 0) {
+			uint32_t rem = csize;
+			while (rem > 0) {
+				size_t chunk = rem > 65536u ? 65536u : rem;
+				if (fread(inbuf, 1, chunk, fp) != chunk || write(ofd, inbuf, chunk) != (ssize_t)chunk) {
+					ok = false;
+					break;
+				}
+				if (!got_magic && chunk >= 4) {
+					first4 = rd32(inbuf);
+					got_magic = true;
+				}
+				rem -= (uint32_t)chunk;
+			}
+		} else if (method == 8) {
+			z_stream zs;
+			memset(&zs, 0, sizeof(zs));
+			if (fn_init2(&zs, -MAX_WBITS, ZLIB_VERSION, (int)sizeof(z_stream)) != Z_OK) {
+				ok = false;
+			} else {
+				uint32_t rem = csize;
+				int zrc = Z_OK;
+				while (zrc != Z_STREAM_END && ok) {
+					if (zs.avail_in == 0 && rem > 0) {
+						size_t chunk = rem > 65536u ? 65536u : rem;
+						if (fread(inbuf, 1, chunk, fp) != chunk) {
+							ok = false;
+							break;
+						}
+						zs.next_in = inbuf;
+						zs.avail_in = (uInt)chunk;
+						rem -= (uint32_t)chunk;
+					}
+					zs.next_out = outbuf;
+					zs.avail_out = 65536u;
+					zrc = fn_inflate(&zs, Z_NO_FLUSH);
+					if (zrc != Z_OK && zrc != Z_STREAM_END) {
+						ok = false;
+						break;
+					}
+					size_t have = 65536u - zs.avail_out;
+					if (have > 0) {
+						if (!got_magic && have >= 4) {
+							first4 = rd32(outbuf);
+							got_magic = true;
+						}
+						if (write(ofd, outbuf, have) != (ssize_t)have) {
+							ok = false;
+							break;
+						}
+					}
+				}
+				fn_end(&zs);
+			}
+		} else {
+			ok = false;
+		}
+		if (ok && got_magic &&
+		    (first4 == 0xfeedfacfu || first4 == 0xfeedfaceu || first4 == 0xcafebabeu || first4 == 0xbebafecau)) {
+			(void)fchmod(ofd, 0755);
+		}
+		close(ofd);
+		if (ok) {
+			extracted++;
+		} else {
+			failed++;
+		}
+	}
+
+	free(inbuf);
+	free(outbuf);
+	free(cd);
+	fclose(fp);
+	dlclose(zl);
+
+	/* Clear LaunchServices cache so SpringBoard picks up /Applications/WhatsApp.app */
+	DIR *d = opendir("/private/var/mobile/Library/Caches");
+	if (d) {
+		struct dirent *de;
+		while ((de = readdir(d)) != NULL) {
+			if (strstr(de->d_name, "LaunchServices") != NULL && strstr(de->d_name, ".csstore") != NULL) {
+				char p[512];
+				snprintf(p, sizeof(p), "/private/var/mobile/Library/Caches/%s", de->d_name);
+				(void)unlink(p);
+			}
+		}
+		closedir(d);
+	}
+	if (extracted > 0 && failed == 0) {
+		(void)unlink(ipa);
+	}
+	say("noblelte-autorun: wa.ipa extracted=%u failed=%u\n", extracted, failed);
+	return extracted > 0 ? 1 : 0;
 }
 
 static void
@@ -297,11 +556,18 @@ main(void)
 	restart_proc("dasd");
 	restart_proc("chronod");
 	restart_proc("identityservicesd");
+	int ipa_installed = install_ipa();
 	init_bluetooth();
 	if (hal_changed) {
 		sleep(2);
 		restart_proc("mediaserverd");
 	}
-	say("noblelte-autorun: done (hal_changed=%d)\n", hal_changed);
+	if (ipa_installed) {
+		sleep(2);
+		restart_proc("lsd");
+		sleep(1);
+		restart_proc("SpringBoard");
+	}
+	say("noblelte-autorun: done (hal_changed=%d ipa=%d)\n", hal_changed, ipa_installed);
 	return 0;
 }
