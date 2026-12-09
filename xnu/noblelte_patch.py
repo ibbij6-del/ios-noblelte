@@ -39,11 +39,13 @@ NOBLELTE_TOUCH_C = r'''/*
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <kern/sched_prim.h>
+#include <mach/mach_time.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 extern void sweet_hid_touch(int finger, int down, int x, int y);
+extern volatile uint64_t noblelte_last_input_at;
 void herolte_touch_probe(void);
 
 /* Exported S7 APM stubs kept for link compatibility (unused on Exynos 7420). */
@@ -171,7 +173,7 @@ ht_bus_init_at(vm_offset_t i2c)
 }
 
 static bool
-ht_msg_at(vm_offset_t i2c, uint8_t addr, bool receive, uint8_t *bytes, unsigned count, bool log_err)
+ht_msg_at_stop(vm_offset_t i2c, uint8_t addr, bool receive, uint8_t *bytes, unsigned count, bool stop, bool log_err)
 {
 	uint32_t last = 0;
 	bool xfer_done = false;
@@ -185,7 +187,7 @@ ht_msg_at(vm_offset_t i2c, uint8_t addr, bool receive, uint8_t *bytes, unsigned 
 	ht_wr(i2c, HSI2C_ADDR, (uint32_t)addr << 10);
 	ht_wr(i2c, HSI2C_CTL, 9u | (receive ? 0x40u : 0x80u));
 	ht_wr(i2c, HSI2C_INT_EN, 0xf80u | (receive ? 0x42u : 1u));
-	ht_wr(i2c, HSI2C_AUTO_CONF, count | (receive ? 0x10000u : 0) | 0x20000u | 0x80000000u);
+	ht_wr(i2c, HSI2C_AUTO_CONF, count | (receive ? 0x10000u : 0) | (stop ? 0x20000u : 0) | 0x80000000u);
 	for (unsigned us = 0; us < 50000; us++) {
 		uint32_t irq = ht_rd(i2c, HSI2C_INT_STAT);
 		if (irq) {
@@ -199,7 +201,7 @@ ht_msg_at(vm_offset_t i2c, uint8_t addr, bool receive, uint8_t *bytes, unsigned 
 			xfer_done = true;
 		}
 		if (receive) {
-			/* Exynos 7420 HSI2C: snapshot RX FIFO count before popping and wait >=1us
+			/* Exynos 7420 HSI2C: snapshot RX FIFO count before popping and wait >=5us
 			 * between FIFO_STAT polls so APB pop latency never duplicates byte 0. */
 			unsigned avail = (ht_rd(i2c, HSI2C_FIFO_STAT) >> 16) & 0x7fu;
 			while (done < count && avail > 0) {
@@ -213,8 +215,11 @@ ht_msg_at(vm_offset_t i2c, uint8_t addr, bool receive, uint8_t *bytes, unsigned 
 				tries++;
 			}
 		}
-		if (done == count && (xfer_done || receive)) {
+		if (done == count && (xfer_done || receive || !stop)) {
 			ht_wr(i2c, HSI2C_INT_EN, 0);
+			if (!stop) {
+				return true;
+			}
 			for (unsigned n = 0; n < 10000; n++) {
 				if (!(ht_rd(i2c, HSI2C_TRANS) & (1u << 17))) {
 					return true;
@@ -237,10 +242,18 @@ ht_msg_at(vm_offset_t i2c, uint8_t addr, bool receive, uint8_t *bytes, unsigned 
 }
 
 static bool
+ht_msg_at(vm_offset_t i2c, uint8_t addr, bool receive, uint8_t *bytes, unsigned count, bool log_err)
+{
+	return ht_msg_at_stop(i2c, addr, receive, bytes, count, true, log_err);
+}
+
+static bool
 ht_pmic_reg_rd(vm_offset_t i2c, uint8_t addr, uint8_t reg, uint8_t *out)
 {
-	return ht_msg_at(i2c, addr, false, &reg, 1, true) &&
-	       ht_msg_at(i2c, addr, true, out, 1, true);
+	return (ht_msg_at_stop(i2c, addr, false, &reg, 1, false, false) &&
+	        ht_msg_at_stop(i2c, addr, true, out, 1, true, false)) ||
+	       (ht_msg_at(i2c, addr, false, &reg, 1, true) &&
+	        ht_msg_at(i2c, addr, true, out, 1, true));
 }
 
 static bool
@@ -299,6 +312,7 @@ ht_enable_supplies(void)
 	} else {
 		printf("NOBLELTE TOUCH: S2MPB02 read failed (i2c9)\n");
 	}
+	ht_sub_i2c = i2c9;
 	ht_msleep(30);
 }
 
@@ -307,7 +321,64 @@ bool noblelte_s2mps15_enable_codec_rails(void);
 bool noblelte_amp_i2c_read(uint8_t reg, uint8_t *out);
 bool noblelte_amp_i2c_write(uint8_t reg, uint8_t val);
 
-static vm_offset_t ht_amp_i2c;
+static vm_offset_t ht_amp_i2c, ht_sub_i2c;
+static unsigned ht_torch_level;
+
+static bool
+ht_sub_bus_ready(void)
+{
+	if (ht_sub_i2c) {
+		return true;
+	}
+	vm_offset_t bus0 = ml_io_map(HT_BUS0_PINS_PA, 0x1000);
+	vm_offset_t i2c9 = ml_io_map(HT_SUB_I2C_PA, 0x1000);
+	if (!bus0 || !i2c9) {
+		return false;
+	}
+	/* hs_i2c9_bus: GPD2-6/7 (bus0 + 0x0e0) func 3, pull-up */
+	ht_wr(bus0, 0x0e8, (ht_rd(bus0, 0x0e8) & ~(0xfu << 12)) | (0xfu << 12));
+	ht_wr(bus0, 0x0e0, (ht_rd(bus0, 0x0e0) & ~(0xffu << 24)) | (0x33u << 24));
+	ht_bus_init_at(i2c9);
+	ht_sub_i2c = i2c9;
+	return true;
+}
+
+/* S2MPB02 @ 0x59 on HSI2C_9 LED flash/torch controller (drivers/leds/leds-s2mpb02.c). */
+bool noblelte_torch_set(unsigned level);
+unsigned noblelte_torch_get(void);
+
+bool
+noblelte_torch_set(unsigned level)
+{
+	if (level > 15u) {
+		level = 15u;
+	}
+	if (!ht_sub_bus_ready()) {
+		return false;
+	}
+	bool ok;
+	if (level == 0u) {
+		ok = ht_pmic_reg_wr(ht_sub_i2c, S2MPB02_ADDR, 0x12u, 0x00u) &&
+		     ht_pmic_reg_wr(ht_sub_i2c, S2MPB02_ADDR, 0x13u, 0x00u);
+	} else {
+		/* FLED_CUR1 (0x14), FLED_TIME1 (0x15), FLED_CTRL1 (0x12)=0xC0 enable+torch, FLED_CTRL2 (0x13)=0x04 I2C */
+		ok = ht_pmic_reg_wr(ht_sub_i2c, S2MPB02_ADDR, 0x14u, (uint8_t)level) &&
+		     ht_pmic_reg_wr(ht_sub_i2c, S2MPB02_ADDR, 0x15u, 0x0fu) &&
+		     ht_pmic_reg_wr(ht_sub_i2c, S2MPB02_ADDR, 0x12u, 0xc0u) &&
+		     ht_pmic_reg_wr(ht_sub_i2c, S2MPB02_ADDR, 0x13u, 0x04u);
+	}
+	if (ok) {
+		ht_torch_level = level;
+	}
+	printf("NOBLELTE TORCH: level=%u (%s)\n", level, ok ? "ok" : "I2C failed");
+	return ok;
+}
+
+unsigned
+noblelte_torch_get(void)
+{
+	return ht_torch_level;
+}
 
 bool
 noblelte_s2mps15_enable_codec_rails(void)
@@ -484,6 +555,7 @@ fts_event(unsigned *lines)
 	}
 	unsigned eid = e[0] & 0x0fu;
 	if (eid == FTS_EV_ENTER_POINTER || eid == FTS_EV_MOTION_POINTER || eid == FTS_EV_LEAVE_POINTER) {
+		noblelte_last_input_at = mach_absolute_time();
 		int tid = (int)((e[0] >> 4) & 0x0fu);
 		if (tid < 0 || tid >= HT_FINGERS) {
 			return true;
@@ -930,6 +1002,149 @@ hg_wifi_thread(__unused void *arg, __unused wait_result_t wr)
 '''
 
 
+
+NOBLELTE_POWER_BLOCK = r'''/*
+ * NOBLELTE (Galaxy Note 5 SM-N920L, Exynos 7420) TMU thermal protection,
+ * screen-off Cortex-A57 parking, and real PMU hardware halt/restart:
+ *   - 4x Exynos 7420 TMUs (0x10060000 big, 0x10064000 little, 0x10068000 GPU,
+ *     0x1006c000 ISP) use 9-bit TRIMINFO [8:0] = 25C, [17:9] = 85C and 9-bit
+ *     CURRENT_TEMP0 (+0x40) [8:0].
+ *   - Parks all 4 Cortex-A57 big cores via sched_perfcontrol_update_recommended_cores(0x0f)
+ *     whenever screen is off (>2 s) or SoC >= herohot (default 72 C; unpark < 64 C).
+ *   - Emergency thermal shutdown at >= 96 C x3 via PS_HOLD (0x105c330c bit 8 low).
+ *   - Also wires PE_halt_restart so shutdown/reboot never spins while(1).
+ */
+extern int (*PE_halt_restart)(unsigned int type);
+extern void sched_perfcontrol_update_recommended_cores(uint32_t recommended_cores);
+
+static vm_offset_t noble_halt_pmu;
+
+static int
+noblelte_halt_restart(unsigned int type)
+{
+	if (!noble_halt_pmu) {
+		return -1;
+	}
+	if (type == kPERestartCPU) {
+		hg_wr(noble_halt_pmu, 0x0400u, 1u); /* EXYNOS7420_SWRESET */
+		for (;;) {}
+	}
+	if (type == kPEHaltCPU || type == kPEUPSDelayHaltCPU) {
+		uint32_t ps = hg_rd(noble_halt_pmu, 0x330cu);
+		hg_wr(noble_halt_pmu, 0x330cu, ps & ~(1u << 8)); /* EXYNOS7420_PS_HOLD_CONTROL */
+		for (;;) {}
+	}
+	return -1;
+}
+
+static const uint32_t noble_tmu_pa[4] = { 0x10060000u, 0x10064000u, 0x10068000u, 0x1006c000u };
+
+static void
+noblelte_power_thread(__unused void *arg, __unused wait_result_t wr)
+{
+	uint32_t hot = 72, tmu_on = 1;
+	PE_parse_boot_argn("herohot", &hot, sizeof(hot));
+	PE_parse_boot_argn("herotmu", &tmu_on, sizeof(tmu_on));
+	uint32_t cool = hot > 8u ? hot - 8u : 0u;
+
+	vm_offset_t pmu = ml_io_map(0x105c0000u, 0x4000u);
+	vm_offset_t tmu[4] = { 0 };
+	int e25[4] = { 0 }, e85[4] = { 0 };
+	unsigned sensors = 0;
+	for (unsigned i = 0; tmu_on && i < 4; i++) {
+		tmu[i] = ml_io_map(noble_tmu_pa[i], 0x200u);
+		if (!tmu[i]) {
+			continue;
+		}
+		uint32_t trim = 0;
+		for (unsigned retry = 0; retry < 5 && trim == 0; retry++) {
+			trim = hg_rd(tmu[i], 0x00u);
+			if (trim == 0) {
+				hg_msleep(2);
+			}
+		}
+		e25[i] = (int)(trim & 0x1ffu);
+		e85[i] = (int)((trim >> 9) & 0x1ffu);
+		if (e25[i] > 0 && e25[i] < 400) {
+			sensors |= (1u << i);
+		}
+		printf("NOBLELTE TMU: %#x trim=%#x (9-bit e25=%d e85=%d)%s\n",
+		    noble_tmu_pa[i], trim, e25[i], e85[i], (sensors & (1u << i)) ? "" : " (unused)");
+	}
+	printf("NOBLELTE POWER: parking A57s on screen-off or SoC >= %u C (restore < %u C)\n", hot, cool);
+
+	bool parked = false, hot_now = false;
+	unsigned crit_cnt = 0;
+	uint64_t last_log = 0;
+	int seen_max = -1000;
+	for (;;) {
+		hg_msleep(500);
+		uint64_t now = mach_absolute_time(), off = herolte_screen_off_at, ns = 0;
+		if (off != 0 && now > off) {
+			absolutetime_to_nanoseconds(now - off, &ns);
+		}
+		bool screen_off = (off != 0 && ns > 2ull * NSEC_PER_SEC);
+		int c[4] = { -1000, -1000, -1000, -1000 }, top = -1000;
+		for (unsigned i = 0; i < 4; i++) {
+			if (!(sensors & (1u << i))) {
+				continue;
+			}
+			int code = (int)(hg_rd(tmu[i], 0x40u) & 0x1ffu);
+			if (code == 0) {
+				continue;
+			}
+			int t = (e85[i] > e25[i] + 20)
+			    ? ((code - e25[i]) * 60 / (e85[i] - e25[i]) + 25)
+			    : (code - e25[i] + 25);
+			if (t > 0 && t < 130) {
+				c[i] = t;
+				if (t > top) {
+					top = t;
+				}
+			}
+		}
+		if (top > seen_max) {
+			seen_max = top;
+		}
+		herolte_soc_top_c = top;
+		if (top > -1000) {
+			if (top >= (int)hot) {
+				hot_now = true;
+			} else if (top < (int)cool) {
+				hot_now = false;
+			}
+			if (top >= 96) {
+				if (++crit_cnt >= 3 && pmu) {
+					printf("NOBLELTE POWER: EMERGENCY THERMAL SHUTDOWN (%d C)!\n", top);
+					hg_wr(pmu, 0x330cu, hg_rd(pmu, 0x330cu) & ~(1u << 8));
+				}
+			} else {
+				crit_cnt = 0;
+			}
+		}
+		bool want_park = screen_off || hot_now;
+		if (want_park != parked) {
+			parked = want_park;
+			sched_perfcontrol_update_recommended_cores(parked ? 0x0fu : 0xffu);
+			printf("NOBLELTE POWER: %s (%#x) (screen %s%s, SoC %d C)\n",
+			    parked ? "parked A57 cores" : "restored 8 cores",
+			    parked ? 0x0fu : 0xffu,
+			    screen_off ? "off" : "on", hot_now ? ", hot" : "", top);
+		}
+		uint64_t since = 0;
+		absolutetime_to_nanoseconds(now - last_log, &since);
+		if (last_log == 0 || since > 30ull * NSEC_PER_SEC) {
+			last_log = now;
+			int b = herolte_fg_temp_dc;
+			printf("NOBLELTE POWER: SoC %d C (big %d little %d gpu %d isp %d; max %d) batt %d.%u C cores=%#x screen=%s\n",
+			    top, c[0], c[1], c[2], c[3], seen_max, b / 10, (unsigned)(b < 0 ? -b : b) % 10,
+			    parked ? 0x0fu : 0xffu, off ? "off" : "on");
+			seen_max = -1000;
+		}
+	}
+}
+
+'''
 
 NOBLELTE_AUDIO_TABLE_H = r'''/* Note 5 (SM-N920L, Exynos 7420) WM1840 (Clearwater) and MAX98505 live speaker tables at 48 kHz (24 MHz MCLK1). */
 static const uint16_t ha_codec_table[][2] = {
@@ -2005,11 +2220,48 @@ def patch_xnu(xnu_dir: Path) -> None:
     )
 
     # 2. a5xelte_keys.c: Note 5 GPIO buttons (Power GPA2-2, Vol+ GPA0-2, Vol- GPA0-3, Home GPA0-5)
+    #    + track noblelte_last_input_at for 15s auto-lock + Vol Up & Vol Down simultaneous torch toggle.
+    keys_path = xnu_dir / "bsd/dev/a5xelte_keys.c"
     replace_exact(
-        xnu_dir / "bsd/dev/a5xelte_keys.c",
+        keys_path,
         "static const uint8_t a5_key_pins[4] = {8 + 4, 3, 4, 5};",
         "static const uint8_t a5_key_pins[4] = {8 + 2, 2, 3, 5}; /* Note 5 */",
         "a5xelte_keys.c Note 5 pins",
+    )
+    replace_exact(
+        keys_path,
+        "extern uint64_t a5xelte_power_pressed_at;\n"
+        "uint64_t a5xelte_power_pressed_at;",
+        "extern uint64_t a5xelte_power_pressed_at;\n"
+        "uint64_t a5xelte_power_pressed_at;\n"
+        "extern volatile uint64_t noblelte_last_input_at;\n"
+        "volatile uint64_t noblelte_last_input_at;\n"
+        "extern bool noblelte_torch_set(unsigned level);\n"
+        "extern unsigned noblelte_torch_get(void);",
+        "a5xelte_keys.c activity & torch decls",
+    )
+    replace_exact(
+        keys_path,
+        "\t\t\t\t\tif (key == 0 && down) {\n"
+        "\t\t\t\t\t\ta5xelte_power_pressed_at = mach_absolute_time();\n"
+        "\t\t\t\t\t}\n"
+        "\t\t\t\t\tsweet_hid_key((int)key, down);",
+        "\t\t\t\t\tnoblelte_last_input_at = mach_absolute_time();\n"
+        "\t\t\t\t\tif (key == 0 && down) {\n"
+        "\t\t\t\t\t\ta5xelte_power_pressed_at = noblelte_last_input_at;\n"
+        "\t\t\t\t\t}\n"
+        "\t\t\t\t\tsweet_hid_key((int)key, down);\n"
+        "\t\t\t\t\t{\n"
+        "\t\t\t\t\t\tstatic bool torch_combo;\n"
+        "\t\t\t\t\t\tbool both_vol = ((sample & ((1u << 2) | (1u << 3))) == 0);\n"
+        "\t\t\t\t\t\tif (both_vol && !torch_combo) {\n"
+        "\t\t\t\t\t\t\ttorch_combo = true;\n"
+        "\t\t\t\t\t\t\t(void)noblelte_torch_set(noblelte_torch_get() ? 0u : 6u);\n"
+        "\t\t\t\t\t\t} else if (!both_vol) {\n"
+        "\t\t\t\t\t\t\ttorch_combo = false;\n"
+        "\t\t\t\t\t\t}\n"
+        "\t\t\t\t\t}",
+        "a5xelte_keys.c activity timestamp & vol+- torch toggle",
     )
 
     # 3. herolte_touch.c: STMicro FTS5AD56 @ 0x49 on HSI2C_7 + S2MPS15/S2MPB02 supplies
@@ -2049,22 +2301,45 @@ def patch_xnu(xnu_dir: Path) -> None:
     gpu_text = gpu_text.replace(old_bus, new_bus, 1)
     print("OK [herolte_gpu.c guard hg_bus_thread] -> herolte_gpu.c")
 
-    # Default S7-only heropower/herotmu/herovgr/herofb2 to 0 on Note 5
+    # Default S7-only herovgr/herofb2 to 0 on Note 5; keep Note 5 heropower=1, herotmu=1 ON!
     for old_s, new_s, lbl in [
-        ('int power = 1;                                          /* heropower=0: no sleep or heat rates (0330) */',
-         'int power = 0;                                          /* Note 5: S7 sleep/heat rates off by default */',
-         "heropower default 0"),
-        ("uint32_t hot = 80, tmu_on = 1;", "uint32_t hot = 80, tmu_on = 0;", "herotmu default 0"),
         ('\t\tuint32_t on = 1;\n\t\tPE_parse_boot_argn("herovgr", &on, sizeof(on));',
          '\t\tuint32_t on = 0;\n\t\tPE_parse_boot_argn("herovgr", &on, sizeof(on));',
          "herovgr default 0"),
         ('\tuint32_t on = 1;\n\tPE_parse_boot_argn("herofb2", &on, sizeof(on));',
          '\tuint32_t on = 0;\n\tPE_parse_boot_argn("herofb2", &on, sizeof(on));',
          "herofb2 default 0"),
+        ('\tnotefe_bright_level = level;',
+         '\tnotefe_bright_level = level;\n\t{\n\t\textern volatile uint32_t noblelte_bright_gen;\n\t\tnoblelte_bright_gen++;\n\t}',
+         "herolte_gpu.c noblelte_bright_gen bump"),
+        ('\tif (power &&\n\t    kernel_thread_start(hg_power_thread, NULL, &thread) == KERN_SUCCESS) {',
+         '\t/* Note 5: real PE_halt_restart (PS_HOLD power-off + SWRESET) */\n'
+         '\tnoble_halt_pmu = ml_io_map(0x105c0000u, 0x4000u);\n'
+         '\tPE_halt_restart = noblelte_halt_restart;\n'
+         '\tif (power &&\n\t    kernel_thread_start(hg_power_thread, NULL, &thread) == KERN_SUCCESS) {',
+         "herolte_gpu.c hook PE_halt_restart + launch hg_power_thread"),
     ]:
         assert gpu_text.count(old_s) == 1, f"[{lbl}] expected 1 match, found {gpu_text.count(old_s)}"
         gpu_text = gpu_text.replace(old_s, new_s, 1)
         print(f"OK [{lbl}] -> herolte_gpu.c")
+
+    # Replace hg_power_thread with Note 5 Exynos 7420 TMU + A57 core parking + thermal shutdown
+    pwr_re = re.compile(
+        r"static void\s*\nhg_power_thread\(__unused void \*arg, __unused wait_result_t wr\)\s*\n\{.*?^\}\s*\n",
+        re.MULTILINE | re.DOTALL,
+    )
+    # Match balanced hg_power_thread body up to the comment/function before hg_twrp_thread or notefe_zc
+    pwr_anchor = "static void\nhg_power_thread(__unused void *arg, __unused wait_result_t wr)"
+    assert gpu_text.count(pwr_anchor) == 1, f"expected 1 hg_power_thread anchor, found {gpu_text.count(pwr_anchor)}"
+    gpu_text = gpu_text.replace(
+        pwr_anchor,
+        "volatile uint32_t noblelte_bright_gen;\n\n" + NOBLELTE_POWER_BLOCK +
+        "static void\nhg_power_thread(void *arg, wait_result_t wr)\n{\n"
+        "\t(void)hp_tmu_pa;\n\t(void)hp_boot_mhz;\n\tnoblelte_power_thread(arg, wr);\n}\n\n"
+        "__attribute__((unused)) static void\nhg_power_thread_unused(__unused void *arg, __unused wait_result_t wr)",
+        1,
+    )
+    print("OK [herolte_gpu.c Note 5 Exynos 7420 TMU/A57 power block] -> herolte_gpu.c")
 
     # Default herogpu=0 in herolte_gpu_probe (until Mali-T760 bringup) + arm AVC panic recorder
     old_gpu_en = "\tint enabled = 1;\n\tthread_t thread;\n\tuint32_t twrp = 0;"
@@ -2100,14 +2375,190 @@ def patch_xnu(xnu_dir: Path) -> None:
         "herolte_wifi.c dynamic hw_rambase select",
     )
 
-    # 6. Default S7-only drivers off on Note 5 (herofg, herohaptic, herochgwdt, sweetfb_nosync, notefe_bl)
+    # 6. Note 5 MAX77833 fuel gauge (herofg=1), haptic/charger S7 stubs off, SweetFramebuffer 2x/brightness/15s idle lock
     bat_path = xnu_dir / "bsd/dev/herolte_battery.c"
     replace_exact(
         bat_path,
-        "herolte_fg_init(void)\n{\n\tint enabled = 1;",
-        "herolte_fg_init(void)\n{\n\tint enabled = 0;",
-        "herolte_battery.c herofg default 0",
+        "#define FG_PINS_PA      0x136d0000u     /* GPI0 +0x00, GPD0 +0x20, GPD1 +0x40 */\n"
+        "/* GPD1 pins 0/1 (HSI2C_0, speaker amp) are left as found. */\n"
+        "#define FG_GPD1         0x40\n"
+        "#define FG_ADDR         0x36u\n"
+        "#define FG_REPCAP       0x05\n"
+        "#define FG_REPSOC       0x06\n"
+        "#define FG_VCELL        0x09\n"
+        "#define FG_CURRENT      0x0a\n"
+        "#define FG_FULLCAP      0x10",
+        "#define FG_PINS_PA      0x13470000u     /* Note 5 pinctrl@13470000: GPD2 +0x0e0 */\n"
+        "/* GPD2-2/3 = HSI2C_1 (MAX77833 fuel gauge); GPD2-0/1 (amp) & GPD2-6/7 (S2MPB02) untouched. */\n"
+        "#define FG_GPD1         0x0e0\n"
+        "#define FG_ADDR         0x36u\n"
+        "#define FG_REPCAP       0x000au\n"
+        "#define FG_REPSOC       0x000cu\n"
+        "#define FG_TEMP         0x0010u\n"
+        "#define FG_VCELL        0x0012u\n"
+        "#define FG_CURRENT      0x0014u\n"
+        "#define FG_FULLCAP      0x0020u",
+        "herolte_battery.c Note 5 MAX77833 regs & GPD2 pins",
     )
+    replace_exact(
+        bat_path,
+        "\t\tif (receive) {\n"
+        "\t\t\twhile (done < count && ((fg_rd(fg_i2c, HSI2C_FIFO_STAT) >> 16) & 0x7fu)) {\n"
+        "\t\t\t\tbytes[done++] = (uint8_t)fg_rd(fg_i2c, HSI2C_RX_DATA);\n"
+        "\t\t\t}\n"
+        "\t\t} else {\n"
+        "\t\t\twhile (done < count && !(fg_rd(fg_i2c, HSI2C_FIFO_STAT) & (1u << 7))) {\n"
+        "\t\t\t\tfg_wr(fg_i2c, HSI2C_TX_DATA, bytes[done++]);\n"
+        "\t\t\t}\n"
+        "\t\t}\n"
+        "\t\tif (done == count && (xfer_done || (receive && stop))) {\n"
+        "\t\t\tfg_wr(fg_i2c, HSI2C_INT_EN, 0);\n"
+        "\t\t\tif (!stop) {\n"
+        "\t\t\t\treturn true;\n"
+        "\t\t\t}\n"
+        "\t\t\tfor (unsigned n = 0; n < 10000; n++) {\n"
+        "\t\t\t\tif (!(fg_rd(fg_i2c, HSI2C_TRANS) & (1u << 17))) {\n"
+        "\t\t\t\t\treturn true;\n"
+        "\t\t\t\t}\n"
+        "\t\t\t\tdelay(1);\n"
+        "\t\t\t}\n"
+        "\t\t\tbreak;\n"
+        "\t\t}\n"
+        "\t\tdelay(1);",
+        "\t\tif (receive) {\n"
+        "\t\t\tunsigned avail = (fg_rd(fg_i2c, HSI2C_FIFO_STAT) >> 16) & 0x7fu;\n"
+        "\t\t\twhile (done < count && avail > 0) {\n"
+        "\t\t\t\tbytes[done++] = (uint8_t)fg_rd(fg_i2c, HSI2C_RX_DATA);\n"
+        "\t\t\t\tavail--;\n"
+        "\t\t\t}\n"
+        "\t\t} else {\n"
+        "\t\t\tunsigned tries = 0;\n"
+        "\t\t\twhile (done < count && tries < 32 && !(fg_rd(fg_i2c, HSI2C_FIFO_STAT) & (1u << 7))) {\n"
+        "\t\t\t\tfg_wr(fg_i2c, HSI2C_TX_DATA, bytes[done++]);\n"
+        "\t\t\t\ttries++;\n"
+        "\t\t\t}\n"
+        "\t\t}\n"
+        "\t\tif (done == count && (xfer_done || receive || !stop)) {\n"
+        "\t\t\tfg_wr(fg_i2c, HSI2C_INT_EN, 0);\n"
+        "\t\t\tif (!stop) {\n"
+        "\t\t\t\treturn true;\n"
+        "\t\t\t}\n"
+        "\t\t\tfor (unsigned n = 0; n < 10000; n++) {\n"
+        "\t\t\t\tif (!(fg_rd(fg_i2c, HSI2C_TRANS) & (1u << 17))) {\n"
+        "\t\t\t\t\treturn true;\n"
+        "\t\t\t\t}\n"
+        "\t\t\t\tdelay(1);\n"
+        "\t\t\t}\n"
+        "\t\t\tbreak;\n"
+        "\t\t}\n"
+        "\t\tdelay(5);",
+        "herolte_battery.c Exynos 7420 RX FIFO pop fix",
+    )
+    replace_exact(
+        bat_path,
+        "static bool\n"
+        "fg_word(uint8_t reg, uint16_t *value)\n"
+        "{\n"
+        "\tuint8_t b[2];\n"
+        "\tfor (unsigned attempt = 0; attempt < 3; attempt++) {\n"
+        "\t\tlck_mtx_lock(&fg_bus_mtx);\n"
+        "\t\tfg_addr = FG_ADDR;\n"
+        "\t\tbool ok = fg_message(false, &reg, 1, false) && fg_message(true, b, 2, true);\n"
+        "\t\tlck_mtx_unlock(&fg_bus_mtx);\n"
+        "\t\tif (ok) {\n"
+        "\t\t\t*value = (uint16_t)(b[0] | (b[1] << 8));\n"
+        "\t\t\treturn true;\n"
+        "\t\t}\n"
+        "\t\tdelay(500);\n"
+        "\t}\n"
+        "\treturn false;\n"
+        "}",
+        "static bool\n"
+        "fg_word(uint16_t reg, uint16_t *value)\n"
+        "{\n"
+        "\tuint8_t b[2];\n"
+        "\tfor (unsigned attempt = 0; attempt < 4; attempt++) {\n"
+        "\t\tuint8_t wb[2] = { (uint8_t)(reg & 0xffu), (uint8_t)(reg >> 8) };\n"
+        "\t\tbool stop_tx = (attempt >= 2);\n"
+        "\t\tlck_mtx_lock(&fg_bus_mtx);\n"
+        "\t\tfg_addr = FG_ADDR;\n"
+        "\t\tbool ok = fg_message(false, wb, 2, stop_tx) && fg_message(true, b, 2, true);\n"
+        "\t\tlck_mtx_unlock(&fg_bus_mtx);\n"
+        "\t\tif (ok) {\n"
+        "\t\t\t*value = (uint16_t)(b[0] | (b[1] << 8));\n"
+        "\t\t\treturn true;\n"
+        "\t\t}\n"
+        "\t\tdelay(500);\n"
+        "\t}\n"
+        "\treturn false;\n"
+        "}",
+        "herolte_battery.c 16-bit LE MAX77833 fg_word",
+    )
+    replace_exact(
+        bat_path,
+        "\t\tif (i2c && fg_pins) {\n"
+        "\t\t\tuint32_t con = fg_rd(fg_pins, FG_GPD1);\n"
+        "\t\t\tprintf(\"HEROLTE FG: GPD1 con=%#x dat=%#x pud=%#x; HSI2C ctl=%#x conf=%#x (as found)\\n\",\n"
+        "\t\t\t    con, fg_rd(fg_pins, FG_GPD1 + 4), fg_rd(fg_pins, FG_GPD1 + 8),\n"
+        "\t\t\t    fg_rd(i2c, HSI2C_CTL), fg_rd(i2c, HSI2C_CONF));\n"
+        "\t\t\t/* GPD1-2/3 to HSI2C (function 2), no pulls, as the DTB hs-i2c1-bus.\n"
+        "\t\t\t * The phone left them as outputs (con 0x1100). */\n"
+        "\t\t\tfg_wr(fg_pins, FG_GPD1 + 8, fg_rd(fg_pins, FG_GPD1 + 8) & ~0xf0u);\n"
+        "\t\t\tfg_wr(fg_pins, FG_GPD1, (con & ~0xff00u) | 0x2200u);\n"
+        "\t\t\tfg_i2c = i2c;\n"
+        "\t\t\tfg_bus_init();\n"
+        "\t\t}",
+        "\t\tvm_offset_t peric0 = ml_io_map(0x13610000u, 0x1000);\n"
+        "\t\tif (peric0) {\n"
+        "\t\t\tfg_wr(peric0, 0x900, fg_rd(peric0, 0x900) | (1u << 9)); /* PCLK_HSI2C1 */\n"
+        "\t\t}\n"
+        "\t\tif (i2c && fg_pins) {\n"
+        "\t\t\tuint32_t con = fg_rd(fg_pins, FG_GPD1);\n"
+        "\t\t\tprintf(\"NOBLELTE FG: GPD2 con=%#x dat=%#x pud=%#x; HSI2C1 ctl=%#x conf=%#x (as found)\\n\",\n"
+        "\t\t\t    con, fg_rd(fg_pins, FG_GPD1 + 4), fg_rd(fg_pins, FG_GPD1 + 8),\n"
+        "\t\t\t    fg_rd(i2c, HSI2C_CTL), fg_rd(i2c, HSI2C_CONF));\n"
+        "\t\t\t/* Note 5 hs-i2c1-bus: GPD2-2/3 to HSI2C1 (func 2), pull-up enabled. */\n"
+        "\t\t\tfg_wr(fg_pins, FG_GPD1 + 8, (fg_rd(fg_pins, FG_GPD1 + 8) & ~0xf0u) | 0xf0u);\n"
+        "\t\t\tfg_wr(fg_pins, FG_GPD1, (con & ~0xff00u) | 0x2200u);\n"
+        "\t\t\tfg_i2c = i2c;\n"
+        "\t\t\tfg_bus_init();\n"
+        "\t\t}",
+        "herolte_battery.c Note 5 PCLK_HSI2C1 + GPD2-2/3",
+    )
+    replace_exact(
+        bat_path,
+        "\tif (fg_word(0x08, &temp)) {",
+        "\tif (fg_word(FG_TEMP, &temp)) {",
+        "herolte_battery.c Note 5 TEMP reg 0x0010",
+    )
+    replace_exact(
+        bat_path,
+        "\t*rem_mah = rem / 2u;\n\t*full_mah = full / 2u;\n\treturn 0;",
+        "\t*rem_mah = rem / 2u;\n\t*full_mah = full / 2u;\n"
+        "\t{\n"
+        "\t\tstatic unsigned fg_logged;\n"
+        "\t\tif (fg_logged++ == 0 || fg_logged % 20 == 0) {\n"
+        "\t\t\tprintf(\"NOBLELTE FG: %u%% %u mV %d mA rem=%u/%u mAh temp=%d.%u C\\n\",\n"
+        "\t\t\t    *percent, *mv, *ma, *rem_mah, *full_mah, herolte_fg_temp_dc / 10,\n"
+        "\t\t\t    (unsigned)(herolte_fg_temp_dc < 0 ? -herolte_fg_temp_dc : herolte_fg_temp_dc) % 10);\n"
+        "\t\t}\n"
+        "\t}\n"
+        "\treturn 0;",
+        "herolte_battery.c log Note 5 FG reading",
+    )
+    bat_txt = bat_path.read_text(encoding="utf-8")
+    if "herolte_chg_poll(bool *external, bool *charging, bool *full)\n{" in bat_txt:
+        replace_exact(
+            bat_path,
+            "herolte_chg_poll(bool *external, bool *charging, bool *full)\n{",
+            "herolte_chg_poll(bool *external, bool *charging, bool *full)\n{\n"
+            "\tint chg_en = 0;\n"
+            "\tPE_parse_boot_argn(\"herochg\", &chg_en, sizeof(chg_en));\n"
+            "\tif (!chg_en) {\n"
+            "\t\treturn -1; /* Note 5 uses MAX77833 MFD, not MAX77854 charger @ 0x69 */\n"
+            "\t}",
+            "herolte_battery.c skip S7 charger 0x69 by default",
+        )
     replace_exact(
         bat_path,
         '\tuint32_t on = 1;\n\tPE_parse_boot_argn("herohaptic", &on, sizeof(on));',
@@ -2133,16 +2584,6 @@ def patch_xnu(xnu_dir: Path) -> None:
         '\t\tPE_parse_boot_argn("sweetfb_nosync", &no_sync, sizeof(no_sync));',
         "SweetFramebuffer.cpp sweetfb_nosync default 1",
     )
-    fb_text = fb_path.read_text(encoding="utf-8")
-    old_bl = '\tuint32_t on = 1;        /* 0420: on by default (the slider works, boot 16); notefe_bl=0: none */'
-    if fb_text.count(old_bl) == 1:
-        replace_exact(
-            fb_path,
-            old_bl,
-            '\tuint32_t on = 0;        /* Note 5: S7/NoteFE DSIM backlight off by default */',
-            "SweetFramebuffer.cpp notefe_bl default 0",
-        )
-
     # Relocate SweetFramebuffer hardcoded 0xa0000000 / 0xa0400000 display surfaces to 0x8e000000..0x8effffff
     # so they NEVER collide with Note 5 managed XNU DRAM at 0x90000000..0xd8000000!
     replace_exact(
@@ -2156,6 +2597,339 @@ def patch_xnu(xnu_dir: Path) -> None:
     assert zc_cnt == 3, f"[SweetFramebuffer.cpp 0xa0400000ULL] expected 3 matches, found {zc_cnt}"
     fb_path.write_text(fb_text2.replace("0xa0400000ULL", "0x8e400000ULL"), encoding="utf-8")
     print("OK [SweetFramebuffer.cpp relocate notefe_zc pool 0xa0400000 -> 0x8e400000] -> SweetFramebuffer.cpp")
+
+    # SweetFramebuffer.cpp v7 upgrades:
+    #   - sweetfb_scale=2 exact 2x parallel copy (720x1280 -> 1440x2560) for 40-60 FPS
+    #   - SWAR pixel brightness scaling in sweet_fb_copy_band (1:1 & 2x) and scaledCopy + dirty wake on slider move
+    #   - heroidleoff=15 s idle auto-lock after 60 s boot settle + instant OLED black on screen off
+    replace_exact(
+        fb_path,
+        'extern "C" uint64_t a5xelte_power_pressed_at;   /* bsd/dev/a5xelte_keys.c */',
+        'extern "C" uint64_t a5xelte_power_pressed_at;   /* bsd/dev/a5xelte_keys.c */\n'
+        'extern "C" volatile uint64_t noblelte_last_input_at;\n'
+        'extern "C" uint32_t notefe_brightness_get(void);\n'
+        'extern "C" volatile uint32_t noblelte_bright_gen;\n'
+        'extern "C" void sweet_hid_key(int key, int down);\n'
+        'static uint64_t noblelte_fb_start_at;',
+        "SweetFramebuffer.cpp v7 externs",
+    )
+    replace_exact(
+        fb_path,
+        "\tint scale = 0;\n"
+        '\tPE_parse_boot_argn("sweetfb_scale", &scale, sizeof(scale));\n'
+        "\tif (scale) {\n"
+        "\t\tfScaled = true;\n"
+        "\t\tfLogicalW = fWidth * 2 / 3;\n"
+        "\t\tfLogicalH = fHeight * 2 / 3;\n"
+        "\t}",
+        "\tnoblelte_fb_start_at = mach_absolute_time();\n"
+        "\tif (noblelte_last_input_at == 0) {\n"
+        "\t\tnoblelte_last_input_at = noblelte_fb_start_at;\n"
+        "\t}\n"
+        "\tint scale = 0;\n"
+        '\tPE_parse_boot_argn("sweetfb_scale", &scale, sizeof(scale));\n'
+        "\tif (scale == 2) {\n"
+        "\t\tfScaled = true;\n"
+        "\t\tfLogicalW = fWidth / 2;\n"
+        "\t\tfLogicalH = fHeight / 2;\n"
+        "\t} else if (scale) {\n"
+        "\t\tfScaled = true;\n"
+        "\t\tfLogicalW = fWidth * 2 / 3;\n"
+        "\t\tfLogicalH = fHeight * 2 / 3;\n"
+        "\t}",
+        "SweetFramebuffer.cpp support sweetfb_scale=2 (720x1280)",
+    )
+    replace_exact(
+        fb_path,
+        "struct sweet_fb_copy_job {\n"
+        "\tuintptr_t       dst;\n"
+        "\tuintptr_t       src;\n"
+        "\tuint64_t        dstStride, srcStride;\n"
+        "\tsize_t          rowBytes;\n"
+        "\tint32_t         rows;\n"
+        "};",
+        "struct sweet_fb_copy_job {\n"
+        "\tuintptr_t       dst;\n"
+        "\tuintptr_t       src;\n"
+        "\tuint64_t        dstStride, srcStride;\n"
+        "\tsize_t          rowBytes;\n"
+        "\tint32_t         rows;\n"
+        "\tuint32_t        srcW;\n"
+        "\tbool            scale2x;\n"
+        "};",
+        "SweetFramebuffer.cpp add scale2x fields to copy job",
+    )
+    replace_exact(
+        fb_path,
+        "static void\n"
+        "sweet_fb_copy_band(const struct sweet_fb_copy_job *job, uint32_t band, uint32_t bands)\n"
+        "{\n"
+        "\tint32_t first = (int32_t)((int64_t)job->rows * band / bands);\n"
+        "\tint32_t last = (int32_t)((int64_t)job->rows * (band + 1) / bands);\n"
+        "\tfor (int32_t y = first; y < last; y++) {\n"
+        "\t\tmemcpy((void *)(job->dst + (uint64_t)y * job->dstStride),\n"
+        "\t\t    (const void *)(job->src + (uint64_t)y * job->srcStride), job->rowBytes);\n"
+        "\t}\n"
+        "}",
+        "static inline uint32_t\n"
+        "sweet_scale_px(uint32_t px, uint32_t lvl)\n"
+        "{\n"
+        "\tuint32_t rb = ((px & 0x00ff00ffu) * lvl) >> 8;\n"
+        "\tuint32_t g = (((px >> 8) & 0xffu) * lvl) >> 8;\n"
+        "\treturn (px & 0xff000000u) | (rb & 0x00ff00ffu) | (g << 8);\n"
+        "}\n\n"
+        "static void\n"
+        "sweet_fb_copy_band(const struct sweet_fb_copy_job *job, uint32_t band, uint32_t bands)\n"
+        "{\n"
+        "\tint32_t first = (int32_t)((int64_t)job->rows * band / bands);\n"
+        "\tint32_t last = (int32_t)((int64_t)job->rows * (band + 1) / bands);\n"
+        "\tuint32_t lvl = notefe_brightness_get();\n"
+        "\tif (job->scale2x) {\n"
+        "\t\tuint32_t sw = job->srcW;\n"
+        "\t\tfor (int32_t y = first; y < last; y++) {\n"
+        "\t\t\tconst uint32_t *in = (const uint32_t *)(job->src + (uint64_t)y * job->srcStride);\n"
+        "\t\t\tuint64_t *o0 = (uint64_t *)(job->dst + (uint64_t)(y * 2) * job->dstStride);\n"
+        "\t\t\tuint64_t *o1 = (uint64_t *)(job->dst + (uint64_t)(y * 2 + 1) * job->dstStride);\n"
+        "\t\t\tif (lvl >= 255u) {\n"
+        "\t\t\t\tfor (uint32_t x = 0; x < sw; x++) {\n"
+        "\t\t\t\t\tuint64_t px = in[x];\n"
+        "\t\t\t\t\tuint64_t p = px | (px << 32);\n"
+        "\t\t\t\t\to0[x] = p;\n"
+        "\t\t\t\t\to1[x] = p;\n"
+        "\t\t\t\t}\n"
+        "\t\t\t} else {\n"
+        "\t\t\t\tfor (uint32_t x = 0; x < sw; x++) {\n"
+        "\t\t\t\t\tuint64_t px = sweet_scale_px(in[x], lvl);\n"
+        "\t\t\t\t\tuint64_t p = px | (px << 32);\n"
+        "\t\t\t\t\to0[x] = p;\n"
+        "\t\t\t\t\to1[x] = p;\n"
+        "\t\t\t\t}\n"
+        "\t\t\t}\n"
+        "\t\t}\n"
+        "\t\treturn;\n"
+        "\t}\n"
+        "\tif (lvl >= 255u) {\n"
+        "\t\tfor (int32_t y = first; y < last; y++) {\n"
+        "\t\t\tmemcpy((void *)(job->dst + (uint64_t)y * job->dstStride),\n"
+        "\t\t\t    (const void *)(job->src + (uint64_t)y * job->srcStride), job->rowBytes);\n"
+        "\t\t}\n"
+        "\t} else {\n"
+        "\t\tuint32_t nw = (uint32_t)(job->rowBytes / 4);\n"
+        "\t\tfor (int32_t y = first; y < last; y++) {\n"
+        "\t\t\tconst uint32_t *in = (const uint32_t *)(job->src + (uint64_t)y * job->srcStride);\n"
+        "\t\t\tuint32_t *out = (uint32_t *)(job->dst + (uint64_t)y * job->dstStride);\n"
+        "\t\t\tfor (uint32_t x = 0; x < nw; x++) {\n"
+        "\t\t\t\tout[x] = sweet_scale_px(in[x], lvl);\n"
+        "\t\t\t}\n"
+        "\t\t}\n"
+        "\t}\n"
+        "}",
+        "SweetFramebuffer.cpp parallel 2x + brightness band copy",
+    )
+    replace_exact(
+        fb_path,
+        "\tstruct sweet_fb_copy_job job = { dst, src, dstStride, srcStride, rowBytes, rows };",
+        "\tstruct sweet_fb_copy_job job = { dst, src, dstStride, srcStride, rowBytes, rows, 0, false };",
+        "SweetFramebuffer.cpp init job in sweet_fb_copy_rows",
+    )
+    replace_exact(
+        fb_path,
+        "AppleCLCD::scaledCopy(uintptr_t src, uint32_t srcRowBytes, int32_t dx, int32_t dy,\n"
+        "    int32_t w, int32_t h)\n"
+        "{\n"
+        "\tstatic uint16_t column[2048];",
+        "AppleCLCD::scaledCopy(uintptr_t src, uint32_t srcRowBytes, int32_t dx, int32_t dy,\n"
+        "    int32_t w, int32_t h)\n"
+        "{\n"
+        "\tif (w > 0 && h > 0 && fLogicalW * 2 == fWidth && fLogicalH * 2 == fHeight) {\n"
+        "\t\tint32_t cw = (dx + w > (int32_t)fLogicalW) ? ((int32_t)fLogicalW - dx) : w;\n"
+        "\t\tint32_t ch = (dy + h > (int32_t)fLogicalH) ? ((int32_t)fLogicalH - dy) : h;\n"
+        "\t\tif (dx < 0 || dy < 0 || cw <= 0 || ch <= 0) {\n"
+        "\t\t\treturn 0;\n"
+        "\t\t}\n"
+        "\t\tstruct sweet_fb_copy_job job = {\n"
+        "\t\t\tfPixels + (uint64_t)(dy * 2) * fRowBytes + (uint64_t)(dx * 2) * 4,\n"
+        "\t\t\tsrc, fRowBytes, srcRowBytes, (size_t)cw * 8, ch, (uint32_t)cw, true\n"
+        "\t\t};\n"
+        "\t\tuint32_t helpers = sweet_fb_copy_helpers;\n"
+        "\t\tif (helpers == 0 || ch < 64) {\n"
+        "\t\t\tsweet_fb_copy_band(&job, 0, 1);\n"
+        "\t\t} else {\n"
+        "\t\t\tIOLockLock(sweet_fb_copy_lock);\n"
+        "\t\t\tsweet_fb_copy = job;\n"
+        "\t\t\tsweet_fb_copy_pending = helpers;\n"
+        "\t\t\tsweet_fb_copy_generation++;\n"
+        "\t\t\tIOLockWakeup(sweet_fb_copy_lock, &sweet_fb_copy_generation, false);\n"
+        "\t\t\tIOLockUnlock(sweet_fb_copy_lock);\n"
+        "\t\t\tsweet_fb_copy_band(&job, 0, helpers + 1);\n"
+        "\t\t\tIOLockLock(sweet_fb_copy_lock);\n"
+        "\t\t\twhile (sweet_fb_copy_pending != 0) {\n"
+        "\t\t\t\tIOLockSleep(sweet_fb_copy_lock, &sweet_fb_copy_pending, THREAD_UNINT);\n"
+        "\t\t\t}\n"
+        "\t\t\tIOLockUnlock(sweet_fb_copy_lock);\n"
+        "\t\t}\n"
+        "\t\treturn (uint64_t)cw * 2u * (uint64_t)ch * 2u * 4u;\n"
+        "\t}\n"
+        "\tstatic uint16_t column[2048];",
+        "SweetFramebuffer.cpp parallel 2x fastpath in scaledCopy",
+    )
+    replace_exact(
+        fb_path,
+        "\t\t\tconst uint32_t *in = (const uint32_t *)(src + (uint64_t)r * srcRowBytes);\n"
+        "\t\t\tfor (int32_t x = 0; x < pw; x++) {\n"
+        "\t\t\t\tout[x] = in[column[x]];\n"
+        "\t\t\t}",
+        "\t\t\tconst uint32_t *in = (const uint32_t *)(src + (uint64_t)r * srcRowBytes);\n"
+        "\t\t\tuint32_t lvl = notefe_brightness_get();\n"
+        "\t\t\tif (lvl >= 255u) {\n"
+        "\t\t\t\tfor (int32_t x = 0; x < pw; x++) {\n"
+        "\t\t\t\t\tout[x] = in[column[x]];\n"
+        "\t\t\t\t}\n"
+        "\t\t\t} else {\n"
+        "\t\t\t\tfor (int32_t x = 0; x < pw; x++) {\n"
+        "\t\t\t\t\tout[x] = sweet_scale_px(in[column[x]], lvl);\n"
+        "\t\t\t\t}\n"
+        "\t\t\t}",
+        "SweetFramebuffer.cpp brightness scaling in scaledCopy fallback",
+    )
+    replace_exact(
+        fb_path,
+        "\tif (fb->fPowerOff) {\n"
+        "\t\t/* Fade out: halve every channel each vsync, then black, then idle. */\n"
+        "\t\tuint32_t step = fb->fFadeStep;\n"
+        "\t\tif (step <= 6) {\n"
+        "\t\t\tfb->fFadeStep = step + 1;\n"
+        "\t\t}\n"
+        "\t\tIOLockUnlock(fb->fLock);\n"
+        "#if defined(ARM64_BOARD_CONFIG_HEROLTE)\n"
+        "\t\tif (step == 0) {\n"
+        "\t\t\tnotefe_zc_off();        /* (0425) the fade is drawn into G1's buffer */\n"
+        "\t\t\therolte_fb_primary();\n"
+        "\t\t}\n"
+        "#endif\n"
+        "\t\tif (step <= 6) {\n"
+        "\t\t\tfor (uint32_t y = 0; y < fb->fHeight; y++) {\n"
+        "\t\t\t\tvolatile uint32_t *row = (volatile uint32_t *)(fb->fPixels + (uint64_t)y * fb->fRowBytes);\n"
+        "\t\t\t\tfor (uint32_t x = 0; x < fb->fWidth; x++) {\n"
+        "\t\t\t\t\trow[x] = step < 6 ? (row[x] >> 1) & 0x7f7f7f7f : 0;\n"
+        "\t\t\t\t}\n"
+        "\t\t\t}\n"
+        "\t\t}\n"
+        "#if defined(ARM64_BOARD_CONFIG_HEROLTE)\n"
+        "\t\tif (step > 6) {\n"
+        "\t\t\t/* (0330) black and off: 5 ticks a second instead of 60, so that whatever waits for them sleeps */\n"
+        "\t\t\tfb->fVsyncNext = 0;\n"
+        "\t\t\tsender->setTimeoutMS(200);\n"
+        "\t\t\treturn;\n"
+        "\t\t}\n"
+        "#endif\n"
+        "\t\tfb->rearmVsync(sender);\n"
+        "\t\treturn;\n"
+        "\t}",
+        "\t{\n"
+        "\t\tstatic uint32_t fb_bright_gen;\n"
+        "\t\tuint32_t bgen = noblelte_bright_gen;\n"
+        "\t\tif (bgen != fb_bright_gen && !fb->fPowerOff) {\n"
+        "\t\t\tfb_bright_gen = bgen;\n"
+        "\t\t\tfb->fDirty = true;\n"
+        "\t\t}\n"
+        "\t}\n"
+        "\tif (fb->fPowerOff) {\n"
+        "\t\t/* Instant clean OLED black (0 mW) then drop to 5 Hz idle ticks. */\n"
+        "\t\tuint32_t step = fb->fFadeStep;\n"
+        "\t\tif (step == 0) {\n"
+        "\t\t\tfb->fFadeStep = 7;\n"
+        "\t\t}\n"
+        "\t\tIOLockUnlock(fb->fLock);\n"
+        "\t\tif (step == 0) {\n"
+        "\t\t\tnotefe_zc_off();\n"
+        "\t\t\therolte_fb_primary();\n"
+        "\t\t\tmemset((void *)fb->fPixels, 0, (size_t)fb->fHeight * fb->fRowBytes);\n"
+        "\t\t}\n"
+        "\t\tfb->fVsyncNext = 0;\n"
+        "\t\tsender->setTimeoutMS(200);\n"
+        "\t\treturn;\n"
+        "\t}\n"
+        "\tint idle_hid_act = -1; /* 1=press, 0=release, -1=none (called outside fLock below) */\n"
+        "\t{\n"
+        "\t\tstatic int idle_off_s = -1;\n"
+        "\t\tstatic uint64_t idle_sent_at;\n"
+        "\t\tstatic bool idle_rel_due;\n"
+        "\t\tif (idle_off_s < 0) {\n"
+        "\t\t\tidle_off_s = 15;\n"
+        "\t\t\tPE_parse_boot_argn(\"heroidleoff\", &idle_off_s, sizeof(idle_off_s));\n"
+        "\t\t}\n"
+        "\t\tif (idle_rel_due) {\n"
+        "\t\t\tidle_rel_due = false;\n"
+        "\t\t\tidle_hid_act = 0;\n"
+        "\t\t} else if (idle_off_s > 0 && noblelte_fb_start_at != 0) {\n"
+        "\t\t\tuint64_t up_ns = 0, idle_ns = 0, sent_ns = 0;\n"
+        "\t\t\tuint64_t last = noblelte_last_input_at > noblelte_fb_start_at ? noblelte_last_input_at : noblelte_fb_start_at;\n"
+        "\t\t\tabsolutetime_to_nanoseconds(now - noblelte_fb_start_at, &up_ns);\n"
+        "\t\t\tabsolutetime_to_nanoseconds(now > last ? (now - last) : 0, &idle_ns);\n"
+        "\t\t\tif (idle_sent_at != 0 && now > idle_sent_at) {\n"
+        "\t\t\t\tabsolutetime_to_nanoseconds(now - idle_sent_at, &sent_ns);\n"
+        "\t\t\t}\n"
+        "\t\t\tif (up_ns >= 60ull * NSEC_PER_SEC && idle_ns >= (uint64_t)idle_off_s * NSEC_PER_SEC &&\n"
+        "\t\t\t    (idle_sent_at == 0 || last > idle_sent_at || sent_ns >= 30ull * NSEC_PER_SEC)) {\n"
+        "\t\t\t\tidle_sent_at = now;\n"
+        "\t\t\t\ta5xelte_power_pressed_at = now;\n"
+        "\t\t\t\tidle_rel_due = true;\n"
+        "\t\t\t\tidle_hid_act = 1;\n"
+        "\t\t\t}\n"
+        "\t\t}\n"
+        "\t}",
+        "SweetFramebuffer.cpp brightness dirty wake + instant OLED black + 15s idle lock",
+    )
+    replace_exact(
+        fb_path,
+        "\tIOLockUnlock(fb->fLock);\n"
+        "\tif (rec != NULL) {\n"
+        "\t\tfb->present(rec);",
+        "\tIOLockUnlock(fb->fLock);\n"
+        "\tif (idle_hid_act >= 0) {\n"
+        "\t\tif (idle_hid_act == 1) {\n"
+        '\t\t\tIOLog("NOBLELTE IDLE: locking screen after idle timeout\\n");\n'
+        "\t\t}\n"
+        "\t\tsweet_hid_key(0, idle_hid_act);\n"
+        "\t}\n"
+        "\tif (rec != NULL) {\n"
+        "\t\tfb->present(rec);",
+        "SweetFramebuffer.cpp dispatch idle HID lock outside fLock",
+    )
+    replace_exact(
+        fb_path,
+        "\t\t\t\tif (since_ns > 3 * NSEC_PER_SEC) {\n"
+        '\t\t\t\t\tIOLog("A5XELTE FB: display-off request ignored (a5fb_keep_on)\\n");\n'
+        "\t\t\t\t\tbreak;\n"
+        "\t\t\t\t}",
+        "\t\t\t\tuint64_t up_ns = 0;\n"
+        "\t\t\t\tif (noblelte_fb_start_at != 0 && mach_absolute_time() > noblelte_fb_start_at) {\n"
+        "\t\t\t\t\tabsolutetime_to_nanoseconds(mach_absolute_time() - noblelte_fb_start_at, &up_ns);\n"
+        "\t\t\t\t}\n"
+        "\t\t\t\tif (since_ns > 3 * NSEC_PER_SEC && up_ns < 60ull * NSEC_PER_SEC) {\n"
+        '\t\t\t\t\tIOLog("A5XELTE FB: display-off request ignored (a5fb_keep_on)\\n");\n'
+        "\t\t\t\t\tbreak;\n"
+        "\t\t\t\t}",
+        "SweetFramebuffer.cpp allow display-off after 60s boot settle",
+    )
+    replace_exact(
+        fb_path,
+        "\t\t\tif (off != fFB->fPowerOff) {\n"
+        "\t\t\t\tfFB->fPowerOff = off;\n"
+        "\t\t\t\tfFB->fFadeStep = 0;\n"
+        "\t\t\t\tfFB->fDirty = true;     /* on: redraw the latest frame */\n"
+        "\t\t\t}",
+        "\t\t\tif (off != fFB->fPowerOff) {\n"
+        "\t\t\t\tfFB->fPowerOff = off;\n"
+        "\t\t\t\tfFB->fFadeStep = 0;\n"
+        "\t\t\t\tfFB->fDirty = true;     /* on: redraw the latest frame */\n"
+        "\t\t\t\tif (!off) {\n"
+        "\t\t\t\t\tnoblelte_last_input_at = mach_absolute_time();\n"
+        "\t\t\t\t}\n"
+        "\t\t\t}",
+        "SweetFramebuffer.cpp reset idle timer on display on",
+    )
 
     # 6b. Note 5 preserved /proc/avc_msg (0x48204000) panic recorder + opt-in auto-reboot to TWRP (heropanicreboot=1)
     emmc_path = xnu_dir / "bsd/dev/a5xelte_emmc.c"
@@ -2416,10 +3190,11 @@ def patch_xnu(xnu_dir: Path) -> None:
         "SweetCPU.cpp Cortex-A57 big cluster name",
     )
 
-    # 10. bsd/dev/herolte_gl.c: built-in Note 5 stability pruner (heropruned=1 default ON, heropruned=0 off)
-    #     Stops non-hardware bloat daemons & failing widgets from thrashing RAM/CPU while keeping Wi-Fi/Safari/Settings/Audio intact.
+    # 10. bsd/dev/herolte_gl.c: built-in Note 5 stability pruner (heropruned=1), sysctl kern.noblelte_torch,
+    #     and Note 5 Exynos 7420 AUD UART (0x11460000) BCM4359 Bluetooth bringup.
+    gl_path = xnu_dir / "bsd/dev/herolte_gl.c"
     replace_exact(
-        xnu_dir / "bsd/dev/herolte_gl.c",
+        gl_path,
         '\tif (strcmp(base, "SiriTTSSynthesizerAU") == 0 || strcmp(base, "KonaSynthesizer") == 0 ||\n'
         '\t    strcmp(base, "MacinTalkAUSP") == 0) {\n'
         '\t\treturn true;\n'
@@ -2441,12 +3216,15 @@ def patch_xnu(xnu_dir: Path) -> None:
         '\t\t\t\t"financed", "fitcore", "fitnesscoachingd", "triald",\n'
         '\t\t\t\t"mediaanalysisd", "itunescloudd", "mapspushd", "navd",\n'
         '\t\t\t\t"adprivacyd", "promotedcontentd", "amsengagementd", "watchlistd",\n'
-        '\t\t\t\t"bluetoothd", "ReportCrash", "analyticsd", "aggregated",\n'
+        '\t\t\t\t"ReportCrash", "analyticsd", "aggregated",\n'
         '\t\t\t\t"homed", "cloudd", "searchd", "vmd",\n'
         '\t\t\t\t"searchpartyd", "remotepairingdeviced", "atc", "destinationd",\n'
         '\t\t\t\t"wifianalyticsd", "osanalyticshelper", "wifip2pd", "awdd",\n'
         '\t\t\t\t"parsec-fbf", "proactived", "duetexpertd", "suggestd",\n'
         '\t\t\t\t"knowledge-agent", "photoanalysisd", "tipsd", "newsd", "bookassetd",\n'
+        '\t\t\t\t"networkserviceproxy", "mobileassetd", "PerfPowerServices",\n'
+        '\t\t\t\t"findmylocated", "nehelper", "passd", "cryptexd",\n'
+        '\t\t\t\t"KaleidoscopePoster", "MauiAUSP", "SiriAUSP",\n'
         '\t\t\t\t"BooksWidgetExtension", "NewsToday2", "StocksWidget", "TipsWidget",\n'
         '\t\t\t\t"FitnessWidget", "PhotosReliveWidget", "MusicWidgets", "HomeWidget",\n'
         '\t\t\t\t"PodcastsWidget", "RemindersWidgetExtension", "PassbookWidgetsExtension-iPhone",\n'
@@ -2460,7 +3238,185 @@ def patch_xnu(xnu_dir: Path) -> None:
         '\t\t\t}\n'
         '\t\t}\n'
         '\t}',
-        "herolte_gl.c built-in stability daemon/widget pruner (heropruned=1)",
+        "herolte_gl.c Note 5 stability pruner (BT enabled + extra bloat pruned)",
+    )
+    replace_exact(
+        gl_path,
+        "SYSCTL_PROC(_kern, OID_AUTO, notefe_bt, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,\n"
+        '    NULL, 0, notefe_bt_sysctl, "I", "Note FE: Bluetooth (1-2 read only, 3 UART loopback, 4 chip power, 5 HCI version, 6 chip off, 7 + patch, 8 + iOS transport)");',
+        "extern bool noblelte_torch_set(unsigned level);\n"
+        "extern unsigned noblelte_torch_get(void);\n"
+        "static int\n"
+        "noblelte_torch_sysctl SYSCTL_HANDLER_ARGS\n"
+        "{\n"
+        "#pragma unused(oidp, arg1, arg2)\n"
+        "\tint value = (int)noblelte_torch_get();\n"
+        "\tint error = sysctl_handle_int(oidp, &value, 0, req);\n"
+        "\tif (error || req->newptr == USER_ADDR_NULL) {\n"
+        "\t\treturn error;\n"
+        "\t}\n"
+        "\tif (value < 0 || value > 15) {\n"
+        "\t\treturn EINVAL;\n"
+        "\t}\n"
+        "\t(void)noblelte_torch_set((unsigned)value);\n"
+        "\treturn 0;\n"
+        "}\n\n"
+        "SYSCTL_PROC(_kern, OID_AUTO, noblelte_torch, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,\n"
+        '    NULL, 0, noblelte_torch_sysctl, "I", "Note 5: rear LED torch 0..15");\n\n'
+        "SYSCTL_PROC(_kern, OID_AUTO, notefe_bt, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,\n"
+        '    NULL, 0, notefe_bt_sysctl, "I", "Note 5: Bluetooth (1-2 read only, 3 UART loopback, 4 chip power, 5 HCI version, 6 chip off, 7 + patch, 8 + iOS transport)");',
+        "herolte_gl.c add sysctl kern.noblelte_torch",
+    )
+    replace_exact(
+        gl_path,
+        "static uint64_t\n"
+        "notefe_bt_rate(vm_offset_t top)",
+        "static uint64_t\n"
+        "notefe_bt_rate(vm_offset_t top)\n"
+        "{\n"
+        "\t(void)top;\n"
+        "\treturn 24000000ull;\n"
+        "}\n\n"
+        "__attribute__((unused)) static uint64_t\n"
+        "notefe_bt_rate_unused(vm_offset_t top)",
+        "herolte_gl.c Note 5 24 MHz AUD UART notefe_bt_rate",
+    )
+    replace_exact(
+        gl_path,
+        "static void\n"
+        "notefe_bt_up(int level, vm_offset_t top, vm_offset_t pins, vm_offset_t pins_i, vm_offset_t uart)\n"
+        "{\n"
+        "\tif (level == 6) {\n"
+        "\t\tnotefe_pin(pins, 0x60, 7, 1, -1, 0);\n"
+        '\t\tprintf("NOTEFE BT: BT_REG_ON low (chip off)\\n");\n'
+        "\t\treturn;\n"
+        "\t}\n"
+        "\tuint64_t rate = notefe_bt_rate(top);\n"
+        "\tif (rate < 1843200 || rate > 1000000000ull) {\n"
+        '\t\tprintf("NOTEFE BT: clock rate %llu Hz unusable, stopping\\n", rate);\n'
+        "\t\treturn;\n"
+        "\t}\n"
+        "\tfor (unsigned pin = 0; pin < 4; pin++) {\n"
+        "\t\tnotefe_pin(pins, 0x00, pin, 2, 3, -1);\n"
+        "\t}",
+        "static void\n"
+        "notefe_bt_up(int level, vm_offset_t top, vm_offset_t pins, vm_offset_t pins_i, vm_offset_t uart)\n"
+        "{\n"
+        "\tstatic vm_offset_t pins_f;\n"
+        "\tif (!pins_f) {\n"
+        "\t\tpins_f = ml_io_map(0x14870000u, 0x1000); /* Note 5 BT_EN: gpf4-1 */\n"
+        "\t}\n"
+        "\tif (!pins_f) {\n"
+        "\t\treturn;\n"
+        "\t}\n"
+        "\tif (level == 6) {\n"
+        "\t\tnotefe_pin(pins_f, 0xa0, 1, 1, -1, 0);\n"
+        '\t\tprintf("NOTEFE BT: BT_EN low (chip off)\\n");\n'
+        "\t\treturn;\n"
+        "\t}\n"
+        "\tuint64_t rate = notefe_bt_rate(top); /* Note 5 CMU_AUD fin_pll = 24 MHz */\n"
+        "\tfor (unsigned pin = 0; pin < 4; pin++) {\n"
+        "\t\tnotefe_pin(pins, 0x20, pin, 2, 3, -1); /* Note 5 gpz1-0..3 uart-bt-active */\n"
+        "\t}",
+        "herolte_gl.c Note 5 AUD UART pins & 24 MHz rate",
+    )
+    replace_exact(
+        gl_path,
+        "\tnotefe_pin(pins_i, 0x20, 3, 1, -1, 1);          /* BT_WAKE output high */\n"
+        "\tnotefe_pin(pins, 0x60, 7, 1, -1, 0);            /* BT_REG_ON output low */\n"
+        "\tdelay(10000);\n"
+        "\tnotefe_pin(pins, 0x60, 7, -1, -1, 1);           /* BT_REG_ON high */\n"
+        "\tdelay(100000);\n"
+        "\tnotefe_wr(uart, 0x0c, 1u << 4);                 /* UMCON: auto RTS/CTS */\n"
+        '\tprintf("NOTEFE BT: chip powered: BT_REG_ON dat %#x, UMSTAT %#x (bit 0 = CTS)\\n", notefe_rd(pins, 0x64),\n'
+        "\t    notefe_rd(uart, 0x1c));",
+        "\tnotefe_pin(pins_i, 0x60, 4, 1, -1, 1);          /* Note 5 BT_WAKE gpr3-4 output high */\n"
+        "\tnotefe_pin(pins_f, 0xa0, 1, 1, -1, 0);          /* Note 5 BT_EN gpf4-1 output low */\n"
+        "\tdelay(10000);\n"
+        "\tnotefe_pin(pins_f, 0xa0, 1, -1, -1, 1);         /* Note 5 BT_EN high */\n"
+        "\tdelay(100000);\n"
+        "\tnotefe_wr(uart, 0x0c, 1u << 4);                 /* UMCON: auto RTS/CTS */\n"
+        '\tprintf("NOTEFE BT: Note 5 chip powered: BT_EN dat %#x, UMSTAT %#x (bit 0 = CTS)\\n", notefe_rd(pins_f, 0xa4),\n'
+        "\t    notefe_rd(uart, 0x1c));",
+        "herolte_gl.c Note 5 BT_EN gpf4-1 & BT_WAKE gpr3-4 power-on",
+    )
+    replace_exact(
+        gl_path,
+        "static void\n"
+        "notefe_bt_probe(int level)\n"
+        "{\n"
+        "\tstatic vm_offset_t top, peric1, pins, pins_i, alive, uart;\n"
+        "\tif (!top) {\n"
+        "\t\ttop = ml_io_map(0x10570000u, 0x1000);\n"
+        "\t\tperic1 = ml_io_map(0x14c80000u, 0x3000);\n"
+        "\t\tpins = ml_io_map(0x14cc0000u, 0x1000);\n"
+        "\t\tpins_i = ml_io_map(0x10e60000u, 0x1000);\n"
+        "\t\talive = ml_io_map(0x10580000u, 0x1000);\n"
+        "\t\tuart = ml_io_map(0x14c20000u, 0x1000);\n"
+        "\t}\n"
+        "\tif (!top || !peric1 || !pins || !pins_i || !alive || !uart) {\n"
+        '\t\tprintf("NOTEFE BT: map failed\\n");\n'
+        "\t\treturn;\n"
+        "\t}\n"
+        "\tuint32_t pclk = notefe_rd(peric1, 0x800), sclk = notefe_rd(peric1, 0x860);\n"
+        '\tprintf("NOTEFE BT: TOP uart1 mux %#x div %#x enable %#x\\n", notefe_rd(top, 0x354), notefe_rd(top, 0x4b4),\n'
+        "\t    notefe_rd(top, 0x960));\n"
+        '\tprintf("NOTEFE BT: PERIC1 mux_user %#x aclk66_user %#x val %#x (pclk_uart1 %u) sclk %#x man %#x %#x qstate %#x\\n",\n'
+        "\t    notefe_rd(peric1, 0x224), notefe_rd(peric1, 0x200), pclk, (pclk >> 13) & 1, sclk, notefe_rd(peric1, 0x1800),\n"
+        "\t    notefe_rd(peric1, 0x1860), notefe_rd(peric1, 0x2424));\n"
+        '\tnotefe_bt_bank("gpe0 (uart1 rx/tx/rts/cts)", pins, 0x00, 0);\n'
+        '\tnotefe_bt_bank("gpj1 (BT_REG_ON)", pins, 0x60, 7);\n'
+        '\tnotefe_bt_bank("gpi2 (BT_WAKE)", pins_i, 0x20, 3);\n'
+        '\tnotefe_bt_bank("gpa2 (BT_HOST_WAKE)", alive, 0x40, 3);\n'
+        "\tif (level < 2) {\n"
+        "\t\treturn;\n"
+        "\t}\n"
+        "\tif (!((pclk >> 13) & 1) || !(sclk & 1)) {\n"
+        '\t\tprintf("NOTEFE BT: uart1 clocks off, registers not read\\n");\n'
+        "\t\treturn;\n"
+        "\t}",
+        "static void\n"
+        "notefe_bt_probe(int level)\n"
+        "{\n"
+        "\tstatic vm_offset_t pmu, aud, lpass, pins, pins_i, pins_f, alive, uart;\n"
+        "\tif (!pmu) {\n"
+        "\t\tpmu = ml_io_map(0x105c0000u, 0x5000);\n"
+        "\t\taud = ml_io_map(0x114c0000u, 0x1000);\n"
+        "\t\tlpass = ml_io_map(0x11400000u, 0x1000);\n"
+        "\t\tpins = ml_io_map(0x114b0000u, 0x1000);\n"
+        "\t\tpins_i = ml_io_map(0x15690000u, 0x1000);\n"
+        "\t\tpins_f = ml_io_map(0x14870000u, 0x1000);\n"
+        "\t\talive = ml_io_map(0x10580000u, 0x1000);\n"
+        "\t\tuart = ml_io_map(0x11460000u, 0x1000);\n"
+        "\t}\n"
+        "\tif (!pmu || !aud || !lpass || !pins || !pins_i || !pins_f || !alive || !uart) {\n"
+        '\t\tprintf("NOTEFE BT: map failed\\n");\n'
+        "\t\treturn;\n"
+        "\t}\n"
+        "\tnotefe_wr(pmu, 0x4000u, 0xfu);\n"
+        "\tfor (unsigned i = 0; i < 1000 && (notefe_rd(pmu, 0x4004u) & 0xfu) != 0xfu; i++) {\n"
+        "\t\tdelay(10);\n"
+        "\t}\n"
+        "\tnotefe_wr(pmu, 0x3028u, 1u << 28);\n"
+        "\t/* Note 5 CMU_AUD: ungate clocks, select 24 MHz fin_pll (bit 0 = 0), zero UART dividers */\n"
+        "\tnotefe_wr(aud, 0x200u, notefe_rd(aud, 0x200u) & ~1u);\n"
+        "\tnotefe_wr(aud, 0x604u, notefe_rd(aud, 0x604u) & ~((0xfu << 24) | (0xfu << 12)));\n"
+        "\tnotefe_wr(aud, 0x800u, 0xffffffffu);\n"
+        "\tnotefe_wr(aud, 0x900u, 0xffffffffu);\n"
+        "\tnotefe_wr(aud, 0xa00u, 0xffffffffu);\n"
+        "\t/* LPASS_CORE_SW_RESET (+0x08): unreset UART (bit 10) + MEM/DMA */\n"
+        "\tnotefe_wr(lpass, 0x08u, notefe_rd(lpass, 0x08u) | (1u << 10) | (1u << 1) | (1u << 0));\n"
+        '\tprintf("NOTEFE BT: Note 5 AUD stat=%#x lpass_rst=%#x cmu mux=%#x div1=%#x\\n",\n'
+        "\t    notefe_rd(pmu, 0x4004u), notefe_rd(lpass, 0x08u), notefe_rd(aud, 0x200u), notefe_rd(aud, 0x604u));\n"
+        '\tnotefe_bt_bank("gpz1 (aud uart)", pins, 0x20, 0);\n'
+        '\tnotefe_bt_bank("gpf4 (BT_EN)", pins_f, 0xa0, 1);\n'
+        '\tnotefe_bt_bank("gpr3 (BT_WAKE)", pins_i, 0x60, 4);\n'
+        '\tnotefe_bt_bank("gpa2 (BT_HOST_WAKE)", alive, 0x40, 1);\n'
+        "\tif (level < 2) {\n"
+        "\t\treturn;\n"
+        "\t}\n"
+        "\tvm_offset_t top = 0;",
+        "herolte_gl.c Note 5 notefe_bt_probe AUD UART 0x11460000",
     )
 
     # 11. Note 5 Speaker Audio (WM1840 + MAX98505 + Exynos 7420 I2S0 + /dev/hakios-audio @ 24 MHz)
