@@ -490,6 +490,51 @@ install_ipa(void)
 }
 
 static void
+register_whatsapp(void)
+{
+	if (access("/Applications/WhatsApp.app/WhatsApp", F_OK) != 0) {
+		return;
+	}
+	/* Force installd/lsd to rescan /Applications on boot if not yet marked */
+	if (access(DROP_DIR "wa.registered", F_OK) != 0) {
+		int rm_lbi = unlink("/private/var/installd/Library/MobileInstallation/LastBuildInfo.plist");
+		say("noblelte-autorun: cleared LastBuildInfo.plist rc=%d errno=%d\n", rm_lbi, rm_lbi ? errno : 0);
+	}
+
+	/* Call [[LSApplicationWorkspace defaultWorkspace] registerApplication:url] via libobjc */
+	void *objc = dlopen("/usr/lib/libobjc.A.dylib", RTLD_LAZY);
+	void *cs = dlopen("/System/Library/Frameworks/CoreServices.framework/CoreServices", RTLD_LAZY);
+	void *fnd = dlopen("/System/Library/Frameworks/Foundation.framework/Foundation", RTLD_LAZY);
+	if (objc && cs && fnd) {
+		void *(*get_cls)(const char *) = dlsym(objc, "objc_getClass");
+		void *(*reg_sel)(const char *) = dlsym(objc, "sel_registerName");
+		void *msg = dlsym(objc, "objc_msgSend");
+		if (get_cls && reg_sel && msg) {
+			void *(*send0)(void *, void *) = (void *(*)(void *, void *))msg;
+			void *(*send1)(void *, void *, void *) = (void *(*)(void *, void *, void *))msg;
+			int (*send1_bool)(void *, void *, void *) = (int (*)(void *, void *, void *))msg;
+			void *nsurl_cls = get_cls("NSURL");
+			void *ws_cls = get_cls("LSApplicationWorkspace");
+			if (nsurl_cls && ws_cls) {
+				void *url = send1(nsurl_cls, reg_sel("fileURLWithPath:"),
+				    (void *)CFSTR("/Applications/WhatsApp.app"));
+				void *ws = send0(ws_cls, reg_sel("defaultWorkspace"));
+				if (url && ws) {
+					int ok = send1_bool(ws, reg_sel("registerApplication:"), url);
+					say("noblelte-autorun: LSApplicationWorkspace registerApplication(/Applications/WhatsApp.app) = %d\n", ok);
+					if (ok) {
+						int fd = open(DROP_DIR "wa.registered", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+						if (fd >= 0) {
+							close(fd);
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+static void
 restart_proc(const char *target)
 {
 	int pids[512];
@@ -559,6 +604,7 @@ main(void)
 	restart_proc("identityservicesd");
 	int ipa_installed = install_ipa();
 	init_bluetooth();
+	register_whatsapp();
 	if (hal_changed) {
 		sleep(2);
 		restart_proc("mediaserverd");
@@ -569,6 +615,6 @@ main(void)
 		sleep(1);
 		restart_proc("SpringBoard");
 	}
-	say("noblelte-autorun: done (hal_changed=%d ipa=%d)\n", hal_changed, ipa_installed);
+	say("noblelte-autorun: done (v7.5 hal_changed=%d ipa=%d)\n", hal_changed, ipa_installed);
 	return 0;
 }
