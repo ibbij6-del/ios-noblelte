@@ -126,7 +126,7 @@ herolte_apm_mngs_voltage(__unused uint8_t value)
 
 #define HT_FINGERS      10
 
-static vm_offset_t ht_alive, ht_pins, ht_i2c;
+static vm_offset_t ht_alive, ht_pins, ht_i2c, ht_amp_i2c, ht_sub_i2c;
 static int ht_sleep;
 static bool ht_down[HT_FINGERS];
 static int ht_x[HT_FINGERS], ht_y[HT_FINGERS];
@@ -321,7 +321,6 @@ bool noblelte_s2mps15_enable_codec_rails(void);
 bool noblelte_amp_i2c_read(uint8_t reg, uint8_t *out);
 bool noblelte_amp_i2c_write(uint8_t reg, uint8_t val);
 
-static vm_offset_t ht_amp_i2c, ht_sub_i2c;
 static unsigned ht_torch_level;
 
 static bool
@@ -1017,6 +1016,11 @@ NOBLELTE_POWER_BLOCK = r'''/*
 extern int (*PE_halt_restart)(unsigned int type);
 extern void sched_perfcontrol_update_recommended_cores(uint32_t recommended_cores);
 
+/* Constants from iokit/IOKit/IOPlatformExpert.h (C++ header). */
+#define NOBLE_PE_HALT_CPU     0u
+#define NOBLE_PE_RESTART_CPU  1u
+#define NOBLE_PE_UPS_HALT_CPU 3u
+
 static vm_offset_t noble_halt_pmu;
 
 static int
@@ -1025,11 +1029,11 @@ noblelte_halt_restart(unsigned int type)
 	if (!noble_halt_pmu) {
 		return -1;
 	}
-	if (type == kPERestartCPU) {
+	if (type == NOBLE_PE_RESTART_CPU) {
 		hg_wr(noble_halt_pmu, 0x0400u, 1u); /* EXYNOS7420_SWRESET */
 		for (;;) {}
 	}
-	if (type == kPEHaltCPU || type == kPEUPSDelayHaltCPU) {
+	if (type == NOBLE_PE_HALT_CPU || type == NOBLE_PE_UPS_HALT_CPU) {
 		uint32_t ps = hg_rd(noble_halt_pmu, 0x330cu);
 		hg_wr(noble_halt_pmu, 0x330cu, ps & ~(1u << 8)); /* EXYNOS7420_PS_HOLD_CONTROL */
 		for (;;) {}
