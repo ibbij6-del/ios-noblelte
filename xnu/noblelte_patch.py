@@ -2620,23 +2620,17 @@ def patch_xnu(xnu_dir: Path) -> None:
         "\tif (scale) {\n"
         "\t\tfScaled = true;\n"
         "\t\tfLogicalW = fWidth * 2 / 3;\n"
-        "\t\tfLogicalH = fHeight * 2 / 3;\n"
-        "\t}",
+        "\t\tfLogicalH = fHeight * 2 / 3;",
         "\tnoblelte_fb_start_at = mach_absolute_time();\n"
         "\tif (noblelte_last_input_at == 0) {\n"
         "\t\tnoblelte_last_input_at = noblelte_fb_start_at;\n"
         "\t}\n"
         "\tint scale = 0;\n"
         '\tPE_parse_boot_argn("sweetfb_scale", &scale, sizeof(scale));\n'
-        "\tif (scale == 2) {\n"
+        "\tif (scale) {\n"
         "\t\tfScaled = true;\n"
-        "\t\tfLogicalW = fWidth / 2;\n"
-        "\t\tfLogicalH = fHeight / 2;\n"
-        "\t} else if (scale) {\n"
-        "\t\tfScaled = true;\n"
-        "\t\tfLogicalW = fWidth * 2 / 3;\n"
-        "\t\tfLogicalH = fHeight * 2 / 3;\n"
-        "\t}",
+        "\t\tfLogicalW = (scale == 2) ? (fWidth / 2) : (fWidth * 2 / 3);\n"
+        "\t\tfLogicalH = (scale == 2) ? (fHeight / 2) : (fHeight * 2 / 3);",
         "SweetFramebuffer.cpp support sweetfb_scale=2 (720x1280)",
     )
     replace_exact(
@@ -2884,8 +2878,7 @@ def patch_xnu(xnu_dir: Path) -> None:
     replace_exact(
         fb_path,
         "\tIOLockUnlock(fb->fLock);\n"
-        "\tif (rec != NULL) {\n"
-        "\t\tfb->present(rec);",
+        "\tif (rec != NULL) {",
         "\tIOLockUnlock(fb->fLock);\n"
         "\tif (idle_hid_act >= 0) {\n"
         "\t\tif (idle_hid_act == 1) {\n"
@@ -2893,8 +2886,7 @@ def patch_xnu(xnu_dir: Path) -> None:
         "\t\t}\n"
         "\t\tsweet_hid_key(0, idle_hid_act);\n"
         "\t}\n"
-        "\tif (rec != NULL) {\n"
-        "\t\tfb->present(rec);",
+        "\tif (rec != NULL) {",
         "SweetFramebuffer.cpp dispatch idle HID lock outside fLock",
     )
     replace_exact(
