@@ -1,13 +1,6 @@
 /*
- * noblelte-autorun: lightweight Note 5 (SM-N920L) iOS 16 stability & audio setup.
+ * noblelte-autorun: Note 5 (SM-N920L) iOS 16 stability, audio, 15s lock & BT setup.
  * Run as root at boot by com.herolte.autorun (/private/var/herolte/autorun).
- *
- *   1. Moves BTAudioHALPlugin.driver out of HAL/ (stops mediaserverd crash loop & CPU burn).
- *   2. Installs /private/var/herolte/audio/HakiosAudio + Info.plist into
- *      /System/Library/Audio/Plug-Ins/HAL/HakiosAudio.driver/.
- *   3. Writes /private/var/db/com.apple.xpc.launchd/disabled.plist for non-hardware daemons.
- *   4. Enables Reduce Transparency (EnhancedBackgroundContrastEnabled) for smoother CPU UI.
- *   5. Restarts mediaserverd once if HAL plug-ins just changed so audio works on first boot.
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <errno.h>
@@ -16,9 +9,11 @@
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 extern int proc_listallpids(void *buffer, int buffersize);
@@ -118,7 +113,6 @@ static void
 write_disabled_jobs(void)
 {
 	static const char *const jobs[] = {
-		"com.apple.bluetoothd",
 		"com.apple.ReportCrash",
 		"com.apple.analyticsd",
 		"com.apple.aggregated",
@@ -146,11 +140,11 @@ write_disabled_jobs(void)
 		"com.apple.ap.promotedcontentd",
 		"com.apple.amsengagementd",
 		"com.apple.watchlistd",
-		"com.apple.searchpartyd",
-		"com.apple.remotepairingdeviced",
+		"com.apple.icloud.searchpartyd",
+		"com.apple.dt.remotepairingdeviced",
 		"com.apple.atc",
-		"com.apple.destinationd",
-		"com.apple.wifi.analyticsd",
+		"com.apple.maps.destinationd",
+		"com.apple.wifianalyticsd",
 		"com.apple.osanalytics.osanalyticshelper",
 		"com.apple.wifip2pd",
 		"com.apple.awdd",
@@ -162,6 +156,13 @@ write_disabled_jobs(void)
 		"com.apple.tipsd",
 		"com.apple.newsd",
 		"com.apple.bookassetd",
+		"com.apple.networkserviceproxy",
+		"com.apple.mobileassetd",
+		"com.apple.PerfPowerServices",
+		"com.apple.findmylocated",
+		"com.apple.nehelper",
+		"com.apple.passd",
+		"com.apple.cryptexd",
 	};
 	(void)mkdir("/private/var/db/com.apple.xpc.launchd", 0755);
 	FILE *f = fopen("/private/var/db/com.apple.xpc.launchd/disabled.plist", "w");
@@ -179,16 +180,26 @@ write_disabled_jobs(void)
 }
 
 static void
-enable_reduce_transparency(void)
+configure_ui_and_autolock(void)
 {
+	int secs = 15;
+	CFNumberRef n15 = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &secs);
+
 	CFPreferencesSetValue(CFSTR("EnhancedBackgroundContrastEnabled"), kCFBooleanTrue,
 	    CFSTR("com.apple.Accessibility"), CFSTR("mobile"), kCFPreferencesAnyHost);
 	(void)CFPreferencesSynchronize(CFSTR("com.apple.Accessibility"), CFSTR("mobile"), kCFPreferencesAnyHost);
-	say("noblelte-autorun: enabled Reduce Transparency\n");
+
+	if (n15) {
+		CFPreferencesSetValue(CFSTR("SBAutoLockTime"), n15,
+		    CFSTR("com.apple.springboard"), CFSTR("mobile"), kCFPreferencesAnyHost);
+		(void)CFPreferencesSynchronize(CFSTR("com.apple.springboard"), CFSTR("mobile"), kCFPreferencesAnyHost);
+		CFRelease(n15);
+	}
+	say("noblelte-autorun: Reduce Transparency on, SBAutoLockTime=15s\n");
 }
 
 static void
-restart_mediaserverd(void)
+restart_proc(const char *target)
 {
 	int pids[512];
 	int nbytes = proc_listallpids(pids, (int)sizeof(pids));
@@ -197,25 +208,63 @@ restart_mediaserverd(void)
 		char name[64];
 		memset(name, 0, sizeof(name));
 		if (pids[i] > 1 && proc_name(pids[i], name, (uint32_t)sizeof(name)) > 0 &&
-		    strcmp(name, "mediaserverd") == 0) {
+		    strcmp(name, target) == 0) {
 			(void)kill(pids[i], SIGTERM);
-			say("noblelte-autorun: restarted mediaserverd pid=%d\n", pids[i]);
+			say("noblelte-autorun: restarted %s pid=%d\n", target, pids[i]);
 		}
+	}
+}
+
+static void
+init_bluetooth(void)
+{
+	const char *hcd_path = DROP_DIR "bt/bt.hcd";
+	struct stat st;
+	if (stat(hcd_path, &st) != 0 || st.st_size < 16 || st.st_size > 262144) {
+		say("noblelte-autorun: no BT patch at %s\n", hcd_path);
+		return;
+	}
+	int fd = open(hcd_path, O_RDONLY);
+	if (fd < 0) {
+		say("noblelte-autorun: open %s failed errno=%d\n", hcd_path, errno);
+		return;
+	}
+	void *buf = malloc((size_t)st.st_size);
+	if (!buf) {
+		close(fd);
+		return;
+	}
+	ssize_t n = read(fd, buf, (size_t)st.st_size);
+	close(fd);
+	if (n != (ssize_t)st.st_size) {
+		free(buf);
+		say("noblelte-autorun: short read on %s\n", hcd_path);
+		return;
+	}
+	int rc_fw = sysctlbyname("kern.notefe_bt_fw", NULL, NULL, buf, (size_t)n);
+	free(buf);
+	int level = 8;
+	int rc_bt = sysctlbyname("kern.notefe_bt", NULL, NULL, &level, sizeof(level));
+	say("noblelte-autorun: BT fw=%d bt=8 -> %d (errno=%d)\n", rc_fw, rc_bt, rc_bt ? errno : 0);
+	if (rc_bt == 0) {
+		sleep(1);
+		restart_proc("bluetoothd");
 	}
 }
 
 int
 main(void)
 {
-	say("noblelte-autorun: starting\n");
+	say("noblelte-autorun: starting (v7)\n");
 	int hal_changed = 0;
 	hal_changed |= disable_bt_audio();
 	hal_changed |= install_audio_plugin();
 	write_disabled_jobs();
-	enable_reduce_transparency();
+	configure_ui_and_autolock();
+	init_bluetooth();
 	if (hal_changed) {
 		sleep(2);
-		restart_mediaserverd();
+		restart_proc("mediaserverd");
 	}
 	say("noblelte-autorun: done (hal_changed=%d)\n", hal_changed);
 	return 0;
