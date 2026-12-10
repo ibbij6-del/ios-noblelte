@@ -3479,6 +3479,40 @@ def patch_xnu(xnu_dir: Path) -> None:
     gpu_text_aud = gpu_text_aud[: ma.start()] + NOBLELTE_AUDIO_BLOCK + "/*\n * What the memory and the buses run at," + gpu_text_aud[ma.end() :]
     gpu_path.write_text(gpu_text_aud, encoding="utf-8")
     print("OK [herolte_gpu.c Note 5 WM1840 + MAX98505 + I2S0 audio driver] -> herolte_gpu.c")
+
+    # 12. Allow @rpath/@executable_path/@loader_path expansion in sweet_amfi_dyld_syscall
+    # Without AMFI_DYLD_OUTPUT_ALLOW_AT_PATH (1<<0), dyld refuses @rpath frameworks for
+    # third-party apps (e.g. WhatsApp Business: @rpath/SharedModules.framework/SharedModules).
+    replace_once(
+        xnu_dir / "bsd/kern/sweet_amfi.c",
+        '\tif (call != 90 || (flags = herolte_gl_dyld_flags()) == 0) {\n'
+        '\t\treturn ENOPOLICY;\n'
+        '\t}\n'
+        '\tif (copyin(arg, &args, sizeof(args)) != 0) {\n'
+        '\t\treturn EFAULT;\n'
+        '\t}\n'
+        '\tprintf("SWEET AMFI: dyld policy for pid %d: input 0x%llx -> 0x%llx\\n",\n'
+        '\t    proc_selfpid(), args.input_flags, flags);\n'
+        '\treturn copyout(&flags, (user_addr_t)args.output, sizeof(flags));',
+        '\tif (call != 90) {\n'
+        '\t\treturn ENOPOLICY;\n'
+        '\t}\n'
+        '\tflags = herolte_gl_dyld_flags();\n'
+        '\tbool is_hgl = (flags != 0);\n'
+        '\tif (!is_hgl) {\n'
+        '\t\t/* Allow @rpath/@executable_path/@loader_path + fallback paths for all apps */\n'
+        '\t\tflags = (1ull << 0) | (1ull << 3);\n'
+        '\t}\n'
+        '\tif (copyin(arg, &args, sizeof(args)) != 0) {\n'
+        '\t\treturn EFAULT;\n'
+        '\t}\n'
+        '\tif (is_hgl) {\n'
+        '\t\tprintf("SWEET AMFI: dyld policy for pid %d: input 0x%llx -> 0x%llx\\n",\n'
+        '\t\t    proc_selfpid(), args.input_flags, flags);\n'
+        '\t}\n'
+        '\treturn copyout(&flags, (user_addr_t)args.output, sizeof(flags));',
+        "sweet_amfi.c allow @rpath expansion for all apps",
+    )
     print("ALL NOBLELTE (Exynos 7420) XNU PATCHES APPLIED CLEANLY!")
 
 
