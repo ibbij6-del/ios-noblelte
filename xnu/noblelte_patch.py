@@ -3483,7 +3483,7 @@ def patch_xnu(xnu_dir: Path) -> None:
     # 12. Allow @rpath/@executable_path/@loader_path expansion in sweet_amfi_dyld_syscall
     # Without AMFI_DYLD_OUTPUT_ALLOW_AT_PATH (1<<0), dyld refuses @rpath frameworks for
     # third-party apps (e.g. WhatsApp Business: @rpath/SharedModules.framework/SharedModules).
-    replace_once(
+    replace_exact(
         xnu_dir / "bsd/kern/sweet_amfi.c",
         '\tif (call != 90 || (flags = herolte_gl_dyld_flags()) == 0) {\n'
         '\t\treturn ENOPOLICY;\n'
