@@ -525,6 +525,55 @@ cf_set_int(CFMutableDictionaryRef d, CFStringRef k, int v)
 }
 
 static void
+mkdir_mobile_tree(const char *base)
+{
+	char sub[512];
+	const char *subs[] = { "", "/Documents", "/Library", "/Library/Caches", "/Library/Preferences", "/tmp" };
+	for (size_t i = 0; i < sizeof(subs) / sizeof(subs[0]); i++) {
+		snprintf(sub, sizeof(sub), "%s%s", base, subs[i]);
+		mkdir_p(sub);
+		(void)chown(sub, 501, 501);
+		(void)chmod(sub, 0755);
+	}
+}
+
+static void
+write_mcm_metadata(const char *dir, const char *ident, int mcm_class)
+{
+	char p[512];
+	snprintf(p, sizeof(p), "%s/.com.apple.mobile_container_manager.metadata.plist", dir);
+	struct stat st;
+	if (stat(p, &st) == 0 && st.st_size > 0) {
+		return;
+	}
+	CFMutableDictionaryRef m = CFDictionaryCreateMutable(kCFAllocatorDefault, 4,
+	    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	if (!m) {
+		return;
+	}
+	CFStringRef cfid = CFStringCreateWithCString(kCFAllocatorDefault, ident, kCFStringEncodingUTF8);
+	if (cfid) {
+		CFDictionarySetValue(m, CFSTR("MCMMetadataIdentifier"), cfid);
+		CFRelease(cfid);
+	}
+	cf_set_int(m, CFSTR("MCMMetadataContentClass"), mcm_class);
+	cf_set_int(m, CFSTR("MCMMetadataSchemaVersion"), 2);
+	CFDataRef data = CFPropertyListCreateData(kCFAllocatorDefault, m,
+	    kCFPropertyListBinaryFormat_v1_0, 0, NULL);
+	CFRelease(m);
+	if (!data) {
+		return;
+	}
+	int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	if (fd >= 0) {
+		(void)write(fd, CFDataGetBytePtr(data), (size_t)CFDataGetLength(data));
+		close(fd);
+		(void)chown(p, 501, 501);
+	}
+	CFRelease(data);
+}
+
+static void
 register_whatsapp(void)
 {
 	if (access("/Applications/WhatsApp.app/WhatsApp", F_OK) != 0) {
@@ -565,18 +614,77 @@ register_whatsapp(void)
 			}
 		}
 	}
+	const char *fb = "/private/var/mobile/Containers/Data/Application/A1B2C3D4-E5F6-4789-ABCD-0123456789AB";
 	if (!cpath) {
-		const char *fb = "/private/var/mobile/Containers/Data/Application/A1B2C3D4-E5F6-4789-ABCD-0123456789AB";
-		mkdir_p(fb);
-		mkdir_p("/private/var/mobile/Containers/Data/Application/A1B2C3D4-E5F6-4789-ABCD-0123456789AB/Documents");
-		mkdir_p("/private/var/mobile/Containers/Data/Application/A1B2C3D4-E5F6-4789-ABCD-0123456789AB/Library/Caches");
-		mkdir_p("/private/var/mobile/Containers/Data/Application/A1B2C3D4-E5F6-4789-ABCD-0123456789AB/Library/Preferences");
-		mkdir_p("/private/var/mobile/Containers/Data/Application/A1B2C3D4-E5F6-4789-ABCD-0123456789AB/tmp");
-		(void)chown(fb, 501, 501);
+		mkdir_mobile_tree(fb);
+		write_mcm_metadata(fb, "net.whatsapp.WhatsAppSMB", 2);
 		cpath = CFSTR("/private/var/mobile/Containers/Data/Application/A1B2C3D4-E5F6-4789-ABCD-0123456789AB");
+	} else {
+		char cbuf[512];
+		if (CFStringGetCString(cpath, cbuf, sizeof(cbuf), kCFStringEncodingUTF8)) {
+			mkdir_mobile_tree(cbuf);
+		}
 	}
 
-	CFMutableDictionaryRef dict = CFDictionaryCreateMutable(kCFAllocatorDefault, 24,
+	/* Create & register all 5 WhatsApp Business App Group containers */
+	static const struct { const char *gid; const char *uuid; } groups[] = {
+		{ "group.net.whatsapp.WhatsApp.shared",     "11111111-2222-3333-4444-555555555501" },
+		{ "group.net.whatsapp.WhatsAppSMB.shared",  "11111111-2222-3333-4444-555555555502" },
+		{ "group.net.whatsapp.WhatsAppSMB.private", "11111111-2222-3333-4444-555555555503" },
+		{ "group.net.whatsapp.family",              "11111111-2222-3333-4444-555555555504" },
+		{ "group.com.facebook.family",              "11111111-2222-3333-4444-555555555505" },
+	};
+	CFMutableDictionaryRef grp_dict = CFDictionaryCreateMutable(kCFAllocatorDefault, 8,
+	    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	CFMutableArrayRef grp_arr = CFArrayCreateMutable(kCFAllocatorDefault, 8, &kCFTypeArrayCallBacks);
+	void *mcm_grp_cls = mcm ? get_cls("MCMSharedDataContainer") : NULL;
+	for (size_t i = 0; i < sizeof(groups) / sizeof(groups[0]); i++) {
+		CFStringRef cfgid = CFStringCreateWithCString(kCFAllocatorDefault, groups[i].gid, kCFStringEncodingUTF8);
+		if (!cfgid) {
+			continue;
+		}
+		CFArrayAppendValue(grp_arr, cfgid);
+		CFStringRef gpath = NULL;
+		if (mcm_grp_cls) {
+			void *gcont = send4_mcm(mcm_grp_cls,
+			    reg_sel("containerWithIdentifier:createIfNecessary:existed:error:"),
+			    (void *)cfgid, 1, NULL, NULL);
+			if (gcont) {
+				void *gurl = send0(gcont, reg_sel("url"));
+				if (gurl) {
+					gpath = (CFStringRef)send0(gurl, reg_sel("path"));
+				}
+			}
+		}
+		if (gpath) {
+			char gbuf[512];
+			if (CFStringGetCString(gpath, gbuf, sizeof(gbuf), kCFStringEncodingUTF8)) {
+				mkdir_mobile_tree(gbuf);
+			}
+			CFDictionarySetValue(grp_dict, cfgid, gpath);
+		} else {
+			char gbuf[512];
+			snprintf(gbuf, sizeof(gbuf), "/private/var/mobile/Containers/Shared/AppGroup/%s", groups[i].uuid);
+			mkdir_mobile_tree(gbuf);
+			write_mcm_metadata(gbuf, groups[i].gid, 7);
+			CFStringRef cfgp = CFStringCreateWithCString(kCFAllocatorDefault, gbuf, kCFStringEncodingUTF8);
+			if (cfgp) {
+				CFDictionarySetValue(grp_dict, cfgid, cfgp);
+				CFRelease(cfgp);
+			}
+		}
+		CFRelease(cfgid);
+	}
+
+	CFMutableDictionaryRef ent_dict = CFDictionaryCreateMutable(kCFAllocatorDefault, 4,
+	    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	if (ent_dict) {
+		CFDictionarySetValue(ent_dict, CFSTR("application-identifier"), CFSTR("57T9237FN3.net.whatsapp.WhatsAppSMB"));
+		CFDictionarySetValue(ent_dict, CFSTR("com.apple.developer.team-identifier"), CFSTR("57T9237FN3"));
+		CFDictionarySetValue(ent_dict, CFSTR("com.apple.security.application-groups"), grp_arr);
+	}
+
+	CFMutableDictionaryRef dict = CFDictionaryCreateMutable(kCFAllocatorDefault, 28,
 	    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
 	CFMutableDictionaryRef env = CFDictionaryCreateMutable(kCFAllocatorDefault, 4,
 	    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
@@ -599,6 +707,12 @@ register_whatsapp(void)
 	cf_set_int(dict, CFSTR("CompatibilityState"), 0);
 	CFDictionarySetValue(dict, CFSTR("IsContainerized"), kCFBooleanTrue);
 	CFDictionarySetValue(dict, CFSTR("Container"), cpath);
+	if (grp_dict) {
+		CFDictionarySetValue(dict, CFSTR("GroupContainers"), grp_dict);
+	}
+	if (ent_dict) {
+		CFDictionarySetValue(dict, CFSTR("Entitlements"), ent_dict);
+	}
 	CFDictionarySetValue(dict, CFSTR("EnvironmentVariables"), env);
 	CFDictionarySetValue(dict, CFSTR("IsDeletable"), kCFBooleanTrue);
 	CFDictionarySetValue(dict, CFSTR("Path"), CFSTR("/Applications/WhatsApp.app"));
@@ -626,7 +740,10 @@ register_whatsapp(void)
 			}
 		}
 	}
-	say("noblelte-autorun: registerApplicationDictionary(/Applications/WhatsApp.app) = %d\n", ok);
+	say("noblelte-autorun: registerApplicationDictionary(/Applications/WhatsApp.app, groups=5) = %d\n", ok);
+	if (ent_dict) CFRelease(ent_dict);
+	if (grp_arr) CFRelease(grp_arr);
+	if (grp_dict) CFRelease(grp_dict);
 	CFRelease(plugins);
 	CFRelease(env);
 	CFRelease(dict);
