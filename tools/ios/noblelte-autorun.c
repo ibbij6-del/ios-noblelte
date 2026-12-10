@@ -22,6 +22,7 @@
 
 extern int proc_listallpids(void *buffer, int buffersize);
 extern int proc_name(int pid, void *buffer, uint32_t buffersize);
+static void restart_proc(const char *target);
 
 #define DROP_DIR "/private/var/herolte/"
 
