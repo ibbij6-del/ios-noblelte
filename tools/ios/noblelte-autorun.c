@@ -86,6 +86,30 @@ disable_bt_audio(void)
 	return rc == 0 ? 1 : 0;
 }
 
+static void
+disable_heat_daemons(void)
+{
+	static const char *const plists[] = {
+		"com.apple.coreduetd.plist",
+		"com.apple.biomed.plist",
+		"com.apple.dasd.plist",
+		"com.apple.chronod.plist",
+	};
+	(void)mkdir("/System/Library/LaunchDaemons.disabled", 0755);
+	unsigned moved = 0;
+	for (size_t i = 0; i < sizeof(plists) / sizeof(plists[0]); i++) {
+		char src[256], dst[256];
+		snprintf(src, sizeof(src), "/System/Library/LaunchDaemons/%s", plists[i]);
+		snprintf(dst, sizeof(dst), "/System/Library/LaunchDaemons.disabled/%s", plists[i]);
+		if (access(src, F_OK) == 0 && rename(src, dst) == 0) {
+			moved++;
+		}
+	}
+	if (moved > 0) {
+		say("noblelte-autorun: moved %u heat LaunchDaemon plists to LaunchDaemons.disabled\n", moved);
+	}
+}
+
 static int
 install_audio_plugin(void)
 {
@@ -490,47 +514,124 @@ install_ipa(void)
 }
 
 static void
+cf_set_int(CFMutableDictionaryRef d, CFStringRef k, int v)
+{
+	CFNumberRef n = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &v);
+	if (n) {
+		CFDictionarySetValue(d, k, n);
+		CFRelease(n);
+	}
+}
+
+static void
 register_whatsapp(void)
 {
 	if (access("/Applications/WhatsApp.app/WhatsApp", F_OK) != 0) {
 		return;
 	}
-	/* Force installd/lsd to rescan /Applications on boot if not yet marked */
-	if (access(DROP_DIR "wa.registered", F_OK) != 0) {
-		int rm_lbi = unlink("/private/var/installd/Library/MobileInstallation/LastBuildInfo.plist");
-		say("noblelte-autorun: cleared LastBuildInfo.plist rc=%d errno=%d\n", rm_lbi, rm_lbi ? errno : 0);
-	}
-
-	/* Call [[LSApplicationWorkspace defaultWorkspace] registerApplication:url] via libobjc */
 	void *objc = dlopen("/usr/lib/libobjc.A.dylib", RTLD_LAZY);
 	void *cs = dlopen("/System/Library/Frameworks/CoreServices.framework/CoreServices", RTLD_LAZY);
 	void *fnd = dlopen("/System/Library/Frameworks/Foundation.framework/Foundation", RTLD_LAZY);
-	if (objc && cs && fnd) {
-		void *(*get_cls)(const char *) = dlsym(objc, "objc_getClass");
-		void *(*reg_sel)(const char *) = dlsym(objc, "sel_registerName");
-		void *msg = dlsym(objc, "objc_msgSend");
-		if (get_cls && reg_sel && msg) {
-			void *(*send0)(void *, void *) = (void *(*)(void *, void *))msg;
-			void *(*send1)(void *, void *, void *) = (void *(*)(void *, void *, void *))msg;
-			int (*send1_bool)(void *, void *, void *) = (int (*)(void *, void *, void *))msg;
-			void *nsurl_cls = get_cls("NSURL");
-			void *ws_cls = get_cls("LSApplicationWorkspace");
-			if (nsurl_cls && ws_cls) {
-				void *url = send1(nsurl_cls, reg_sel("fileURLWithPath:"),
-				    (void *)CFSTR("/Applications/WhatsApp.app"));
-				void *ws = send0(ws_cls, reg_sel("defaultWorkspace"));
-				if (url && ws) {
-					int ok = send1_bool(ws, reg_sel("registerApplication:"), url);
-					say("noblelte-autorun: LSApplicationWorkspace registerApplication(/Applications/WhatsApp.app) = %d\n", ok);
-					if (ok) {
-						int fd = open(DROP_DIR "wa.registered", O_WRONLY | O_CREAT | O_TRUNC, 0644);
-						if (fd >= 0) {
-							close(fd);
-						}
-					}
+	void *mcm = dlopen("/System/Library/PrivateFrameworks/MobileContainerManager.framework/MobileContainerManager", RTLD_LAZY);
+	if (!objc || !cs || !fnd) {
+		say("noblelte-autorun: dlopen frameworks failed\n");
+		return;
+	}
+	void *(*get_cls)(const char *) = dlsym(objc, "objc_getClass");
+	void *(*reg_sel)(const char *) = dlsym(objc, "sel_registerName");
+	void *msg = dlsym(objc, "objc_msgSend");
+	if (!get_cls || !reg_sel || !msg) {
+		return;
+	}
+	void *(*send0)(void *, void *) = (void *(*)(void *, void *))msg;
+	int (*send1_bool)(void *, void *, void *) = (int (*)(void *, void *, void *))msg;
+	void *(*send4_mcm)(void *, void *, void *, int, void *, void *) =
+	    (void *(*)(void *, void *, void *, int, void *, void *))msg;
+
+	CFStringRef bid = CFSTR("net.whatsapp.WhatsAppSMB");
+	CFStringRef cpath = NULL;
+	if (mcm) {
+		void *mcm_cls = get_cls("MCMAppDataContainer");
+		if (mcm_cls) {
+			void *cont = send4_mcm(mcm_cls,
+			    reg_sel("containerWithIdentifier:createIfNecessary:existed:error:"),
+			    (void *)bid, 1, NULL, NULL);
+			if (cont) {
+				void *curl = send0(cont, reg_sel("url"));
+				if (curl) {
+					cpath = (CFStringRef)send0(curl, reg_sel("path"));
 				}
 			}
 		}
+	}
+	if (!cpath) {
+		const char *fb = "/private/var/mobile/Containers/Data/Application/A1B2C3D4-E5F6-4789-ABCD-0123456789AB";
+		mkdir_p(fb);
+		mkdir_p("/private/var/mobile/Containers/Data/Application/A1B2C3D4-E5F6-4789-ABCD-0123456789AB/Documents");
+		mkdir_p("/private/var/mobile/Containers/Data/Application/A1B2C3D4-E5F6-4789-ABCD-0123456789AB/Library/Caches");
+		mkdir_p("/private/var/mobile/Containers/Data/Application/A1B2C3D4-E5F6-4789-ABCD-0123456789AB/Library/Preferences");
+		mkdir_p("/private/var/mobile/Containers/Data/Application/A1B2C3D4-E5F6-4789-ABCD-0123456789AB/tmp");
+		(void)chown(fb, 501, 501);
+		cpath = CFSTR("/private/var/mobile/Containers/Data/Application/A1B2C3D4-E5F6-4789-ABCD-0123456789AB");
+	}
+
+	CFMutableDictionaryRef dict = CFDictionaryCreateMutable(kCFAllocatorDefault, 24,
+	    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	CFMutableDictionaryRef env = CFDictionaryCreateMutable(kCFAllocatorDefault, 4,
+	    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	CFMutableDictionaryRef plugins = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
+	    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	if (!dict || !env || !plugins) {
+		return;
+	}
+	CFStringRef tmpdir = CFStringCreateWithFormat(kCFAllocatorDefault, NULL, CFSTR("%@/tmp"), cpath);
+	CFDictionarySetValue(env, CFSTR("CFFIXED_USER_HOME"), cpath);
+	CFDictionarySetValue(env, CFSTR("HOME"), cpath);
+	if (tmpdir) {
+		CFDictionarySetValue(env, CFSTR("TMPDIR"), tmpdir);
+		CFRelease(tmpdir);
+	}
+
+	CFDictionarySetValue(dict, CFSTR("ApplicationType"), CFSTR("System"));
+	CFDictionarySetValue(dict, CFSTR("CFBundleIdentifier"), bid);
+	CFDictionarySetValue(dict, CFSTR("CodeInfoIdentifier"), bid);
+	cf_set_int(dict, CFSTR("CompatibilityState"), 0);
+	CFDictionarySetValue(dict, CFSTR("IsContainerized"), kCFBooleanTrue);
+	CFDictionarySetValue(dict, CFSTR("Container"), cpath);
+	CFDictionarySetValue(dict, CFSTR("EnvironmentVariables"), env);
+	CFDictionarySetValue(dict, CFSTR("IsDeletable"), kCFBooleanTrue);
+	CFDictionarySetValue(dict, CFSTR("Path"), CFSTR("/Applications/WhatsApp.app"));
+	CFDictionarySetValue(dict, CFSTR("SignerOrganization"), CFSTR("Apple Inc."));
+	cf_set_int(dict, CFSTR("SignatureVersion"), 132352);
+	CFDictionarySetValue(dict, CFSTR("SignerIdentity"), CFSTR("Apple iPhone OS Application Signing"));
+	CFDictionarySetValue(dict, CFSTR("IsAdHocSigned"), kCFBooleanTrue);
+	cf_set_int(dict, CFSTR("LSInstallType"), 1);
+	cf_set_int(dict, CFSTR("HasMIDBasedSINF"), 0);
+	cf_set_int(dict, CFSTR("MissingSINF"), 0);
+	cf_set_int(dict, CFSTR("FamilyID"), 0);
+	cf_set_int(dict, CFSTR("IsOnDemandInstallCapable"), 0);
+	CFDictionarySetValue(dict, CFSTR("_LSBundlePlugins"), plugins);
+
+	void *ws_cls = get_cls("LSApplicationWorkspace");
+	int ok = 0;
+	if (ws_cls) {
+		void *ws = send0(ws_cls, reg_sel("defaultWorkspace"));
+		if (ws) {
+			for (int tries = 0; tries < 4 && !ok; tries++) {
+				if (tries > 0) {
+					sleep(2);
+				}
+				ok = send1_bool(ws, reg_sel("registerApplicationDictionary:"), (void *)dict);
+			}
+		}
+	}
+	say("noblelte-autorun: registerApplicationDictionary(/Applications/WhatsApp.app) = %d\n", ok);
+	CFRelease(plugins);
+	CFRelease(env);
+	CFRelease(dict);
+	if (ok) {
+		sleep(1);
+		restart_proc("SpringBoard");
 	}
 }
 
@@ -591,9 +692,10 @@ init_bluetooth(void)
 int
 main(void)
 {
-	say("noblelte-autorun: starting (v7.3)\n");
+	say("noblelte-autorun: starting (v7.6)\n");
 	int hal_changed = 0;
 	hal_changed |= disable_bt_audio();
+	disable_heat_daemons();
 	hal_changed |= install_audio_plugin();
 	write_disabled_jobs();
 	configure_ui_and_autolock();
