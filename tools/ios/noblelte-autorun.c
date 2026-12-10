@@ -579,6 +579,22 @@ register_whatsapp(void)
 	if (access("/Applications/WhatsApp.app/WhatsApp", F_OK) != 0) {
 		return;
 	}
+	/* Ensure BulletinBoard & UserNotifications dirs are writable by mobile so Allow Notifications persists */
+	const char *notif_dirs[] = {
+		"/private/var/mobile/Library/BulletinBoard",
+		"/private/var/mobile/Library/UserNotifications",
+		"/private/var/mobile/Library/UserNotifications/Remote",
+	};
+	for (size_t i = 0; i < sizeof(notif_dirs) / sizeof(notif_dirs[0]); i++) {
+		mkdir_p(notif_dirs[i]);
+		(void)chown(notif_dirs[i], 501, 501);
+		(void)chmod(notif_dirs[i], 0755);
+	}
+	/* Only register once as User so future boots don't reset notification/TCC permissions */
+	if (access("/private/var/herolte/wa_user_v78.done", F_OK) == 0) {
+		say("noblelte-autorun: WhatsApp already registered as User (v7.8), skipping\n");
+		return;
+	}
 	void *objc = dlopen("/usr/lib/libobjc.A.dylib", RTLD_LAZY);
 	void *cs = dlopen("/System/Library/Frameworks/CoreServices.framework/CoreServices", RTLD_LAZY);
 	void *fnd = dlopen("/System/Library/Frameworks/Foundation.framework/Foundation", RTLD_LAZY);
@@ -701,7 +717,7 @@ register_whatsapp(void)
 		CFRelease(tmpdir);
 	}
 
-	CFDictionarySetValue(dict, CFSTR("ApplicationType"), CFSTR("System"));
+	CFDictionarySetValue(dict, CFSTR("ApplicationType"), CFSTR("User"));
 	CFDictionarySetValue(dict, CFSTR("CFBundleIdentifier"), bid);
 	CFDictionarySetValue(dict, CFSTR("CodeInfoIdentifier"), bid);
 	cf_set_int(dict, CFSTR("CompatibilityState"), 0);
@@ -740,7 +756,7 @@ register_whatsapp(void)
 			}
 		}
 	}
-	say("noblelte-autorun: registerApplicationDictionary(/Applications/WhatsApp.app, groups=5) = %d\n", ok);
+	say("noblelte-autorun: registerApplicationDictionary(/Applications/WhatsApp.app, type=User, groups=5) = %d\n", ok);
 	if (ent_dict) CFRelease(ent_dict);
 	if (grp_arr) CFRelease(grp_arr);
 	if (grp_dict) CFRelease(grp_dict);
@@ -748,6 +764,11 @@ register_whatsapp(void)
 	CFRelease(env);
 	CFRelease(dict);
 	if (ok) {
+		int mfd = open("/private/var/herolte/wa_user_v78.done", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+		if (mfd >= 0) {
+			(void)write(mfd, "1\n", 2);
+			close(mfd);
+		}
 		sleep(1);
 		restart_proc("SpringBoard");
 	}
